@@ -37,3 +37,4 @@ Limits are on by default: 60 API requests per minute per visitor (`WAYFARER_RATE
 `backend/app` planner (OR-Tools), hours, places, nlp, webhours, store · `frontend/index.html` map and UI · `streamlit_landing` Streamlit front door.
 
 Data © OpenStreetMap contributors. Free demo servers have fair-use limits. Times are estimates; check opening hours.
+link: https://wayfarer-21-3zawd7cg2y97shr3a9exz2.streamlit.app/
