@@ -146,3 +146,12 @@ def test_a_fetched_file_is_indexed_in_batches(index, tmp_path, monkeypatch):
         c.executemany('insert into r values(?,?,?,?,?,?,?,?,?,?,?)', [row(f'Corner Shop {chr(97 + n % 26)}{chr(97 + n // 26 % 26)}', n / 1000) for n in range(5200)])
     assert localindex._index(f, *HERE) == 5200
     assert localindex.search('corner shop ab', *HERE)[0]['name'] == 'Corner Shop ab'
+
+
+def test_a_small_area_is_still_checked_against_the_wider_one(index, monkeypatch):
+    monkeypatch.setattr(localindex, 'HALF', .08)
+    centre = [row(f'Centre {i}', i / 20, code='560002', addr='Church Street') for i in range(40)]
+    suburb = [row(f'Suburb {i}', 13 + i / 20, code='560066', addr='Whitefield') for i in range(40)]
+    localindex.store(centre + suburb + [row('Dosa Corner', 1, code='560066', addr='Whitefield')], *HERE)
+    assert not localindex.search('dosa corner', *HERE)  # it belongs to the suburb
+    assert localindex.search('centre 5', *HERE) and not localindex.search('suburb 5', *HERE)  # the suburb itself is not saved

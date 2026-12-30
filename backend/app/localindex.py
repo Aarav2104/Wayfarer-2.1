@@ -13,6 +13,7 @@ from .aliases import _skeleton, expand, form_starting, sounds_like
 CATALOG = 'https://stac.overturemaps.org/catalog.json'
 # A free Render server has 512 MB and a tenth of a processor, so it loads a smaller square.
 HALF = float(os.getenv('WAYFARER_AREA') or (0.08 if os.getenv('RENDER') else 0.15))
+WIDE = max(HALF, 0.15)  # positions are checked against this square, because a small one cannot show that a shop belongs across town
 KEEP_KM, KEEP_DAYS, MAX_ROWS = min(9, HALF * 61), 90, 1_200_000
 KINDS = {  # Overture category -> the OpenStreetMap kind the rest of the app uses
     'bank_or_credit_union': 'amenity=bank', 'atm': 'amenity=atm', 'pharmacy_and_drug_store': 'amenity=pharmacy', 'pharmacy': 'amenity=pharmacy',
@@ -171,7 +172,7 @@ def _save(read, lat, lon):
             c.executemany('insert into f(rowid, words) values(?,?)', fs)
             ps.clear(), fs.clear()
         for k, (gid, name, brand, cat, cf, addr, loc, ph, la, lo, _) in enumerate(read()):
-            if not keep[k] or gid in have or not name or cat == 'airport':  # airports here are mostly check-ins made elsewhere
+            if not keep[k] or abs(la - lat) > HALF or abs(lo - lon) > HALF or gid in have or not name or cat == 'airport':  # airports here are mostly check-ins made elsewhere
                 continue
             name, _, rest = name.partition('|')  # "Domino's Pizza | Magadi Road, Bangalore"
             name = name.strip()[:120]
@@ -212,7 +213,7 @@ def _fetch(source, lat, lon, to):
         q = d.execute(f"""select id, names.primary, brand.names.primary, basic_category, confidence, addresses[1].freeform, addresses[1].locality,
             phones[1], bbox.ymin, bbox.xmin, addresses[1].postcode from read_parquet('{source}')
             where bbox.xmin between ? and ? and bbox.ymin between ? and ? and confidence >= 0.2
-            and coalesce(operating_status, 'open') <> 'permanently_closed'""", [lon - HALF, lon + HALF, lat - HALF, lat + HALF])
+            and coalesce(operating_status, 'open') <> 'permanently_closed'""", [lon - WIDE, lon + WIDE, lat - WIDE, lat + WIDE])
         while rows := q.fetchmany(4000):
             c.executemany('insert into r values(?,?,?,?,?,?,?,?,?,?,?)', rows)
 
