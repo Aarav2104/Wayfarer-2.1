@@ -114,6 +114,8 @@ def rank(ts, cands, origin, near=False, filters=None, area=()):
 
 
 def is_sure(res, limit=LOCAL_KM):
+    if res and res[0].get('cf', 1) < localindex.KNOWN:
+        return False
     # `cover` guards against a short query matching a long, different name (SBH and SBH Mutual Fund Office).
     if not res or res[0]['match'] < 0.8 or res[0]['cover'] < 0.4 or res[0]['km'] > limit:
         return False
@@ -212,7 +214,8 @@ async def suggest(place, lat, lon, filters=None, most=7):
     ts = places.toks(expand(place))
     good = [c for c in rank(ts, localindex.search(place, lat, lon, typing=True), (lat, lon), True, filters) if c['match'] >= 0.75]
     good = localindex.distinct(good)
-    strong = good and good[0]['cover'] >= 0.5 and good[0]['match'] >= 0.9
+    top = next((c for c in good if c['cf'] >= localindex.KNOWN), good[0] if good else None)
+    strong = top and top['cover'] >= 0.5 and top['match'] >= 0.9
     other = [c for _, found in localindex.alike(' '.join(distinctive(ts)) or place, lat, lon, typing=True) for c in found] if len(good) < 4 or not strong else []
     rows = good[:most] if strong else other[:most - 2] + good[:2] if other else good
     if not strong:  # weak matches only add noise under good guesses
@@ -333,6 +336,8 @@ async def find(place, area, filters, lat, lon, radius, near=False, hints=None):
         note = f'No “{typed}” is marked on the map close to you. The nearest is {res[0]["km"]:.1f} km away. If you meant the one here, use “Set on map”.'
     elif doubt:
         note = f'Map search is only partly working right now, so there may be a closer “{typed}” than these.'
+    elif res[0].get('cf', 1) < localindex.KNOWN:
+        note = f'“{typed}” is listed here, but the map data is not sure about it. Please check before you go.'
     elif not in_address:
         note = f'“{area}” was not found on the map, so please check which one you meant.'
     elif not sure:

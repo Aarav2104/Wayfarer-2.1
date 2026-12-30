@@ -35,7 +35,7 @@ input:focus{border-color:#000;outline:none}
 #sug{list-style:none;margin:8px 0 0;padding:0;border:1.5px solid var(--line);border-radius:12px;overflow:hidden auto;max-height:min(420px,48vh);display:none}
 #sug li{padding:9px 14px;cursor:pointer;display:flex;gap:12px;align-items:center;justify-content:space-between;min-height:44px}
 #sug li+li{border-top:1px solid var(--line)}#sug li[aria-selected=true],#sug li:hover{background:var(--soft)}
-#sugx{display:none;margin-top:8px;padding:12px 14px;border-radius:12px;background:var(--cream)}#map.pick{cursor:crosshair}
+#sugx,#sugf{display:none;margin-top:8px;padding:12px 14px;border-radius:12px;background:var(--cream)}#map.pick{cursor:crosshair}
 #sug .sub{display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden}#sug .km{white-space:nowrap;font-size:14px;font-weight:500}
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 4px}
 .chip{font:inherit;font-size:13px;border:0;background:var(--soft);border-radius:50px;padding:6px 12px;cursor:pointer;min-height:32px}
@@ -92,6 +92,7 @@ details summary{cursor:pointer;font-weight:500;padding:8px 0}
     <input id="q" aria-label="Add a task" placeholder="Bank before 2 pm, buy medicines…" enterkeyhint="send" role="combobox" aria-expanded="false" aria-controls="sug" aria-autocomplete="list">
     <button class="btn" type="submit">Add</button>
    </form>
+   <div id="sugf"></div>
    <ul id="sug" role="listbox" aria-label="Matching places"></ul>
    <div id="sugx"></div>
    <div class="chips" id="chips"></div>
@@ -345,20 +346,24 @@ async function go(){if(S.on){navigator.geolocation.clearWatch(wid);S.on=false;to
 $('#f').onsubmit=e=>{e.preventDefault();if(sg.at>=0)return pick(sg.at);const v=$('#q').value;$('#q').value='';hideSug();add(v)};
 /* ---- suggestions while typing, like a map's search box ---- */
 const sg={items:[],at:-1,n:0,t:0,ready:null,loading:null};
-function hideSug(){sg.n++;clearTimeout(sg.t);sg.items=[];sg.at=-1;$('#sug').style.display=$('#sugx').style.display='none';$('#chips').style.display='';$('#q').setAttribute('aria-expanded','false');$('#q').removeAttribute('aria-activedescendant')}
+function hideSug(){if(sg.was){$('#side').dataset.s=sg.was;sg.was=null}sg.n++;clearTimeout(sg.t);sg.items=[];sg.at=-1;$('#sug').style.display=$('#sugx').style.display=$('#sugf').style.display='none';$('#chips').style.display='';$('#q').setAttribute('aria-expanded','false');$('#q').removeAttribute('aria-activedescendant')}
 /* load the places around the start point once, so that searching there is instant */
 function prep(){const o=start();if(!o||sg.loading||(sg.ready&&hav(sg.ready,o)<3))return;sg.loading=o;
  api('area',{lat:o.lat,lon:o.lon}).then(r=>{sg.ready=r.ready?o:null},()=>{}).finally(()=>{sg.loading=null;if(document.activeElement===$('#q'))askSug()})}
+/* say where distances are measured from: an old start point across town makes every "nearest" look wrong */
+const fromHtml=()=>S.user?'':`<div class="row" style="gap:8px;flex-wrap:wrap"><span class="sub" style="flex:1 1 170px">${S.start?'Distances are from your saved start point, not from where you are.':'Set where you are to see what is nearest.'}</span><button type="button" class="btn sm" id="bHere">Use my location</button><button type="button" class="btn sec sm" id="bSet">Set on map</button></div>`;
+const showFrom=()=>{const h=fromHtml(),f=$('#sugf');if(innerWidth<=820&&$('#side').dataset.s!=='full'){sg.was=$('#side').dataset.s;$('#side').dataset.s='full'}f.innerHTML=h;f.style.display=h?'block':'none'};
 function showSug(note){const q=$('#q').value.trim();
  $('#sug').innerHTML=(note?`<li aria-disabled="true"><span class="sub">${esc(note)}</span></li>`:'')+sg.items.map((c,i)=>`<li role="option" id="sg${i}" data-i="${i}" aria-selected="${i===sg.at}"><span><b>${esc(c.name)}</b><span class="sub">${esc(c.addr||'')}</span></span><span class="km">${fmtD(c.km)}${c.mine?` <button type="button" class="btn sec sm" data-forget="${i}" aria-label="Forget ${esc(c.name)}">Forget</button>`:''}</span></li>`).join('')
   +`<li role="option" id="sg${sg.items.length}" data-i="${sg.items.length}" aria-selected="${sg.at===sg.items.length}"><span class="sub">Search the map for “${esc(q)}”</span></li>`;
  /* free map data has gaps: say so when the nearest is far, and offer a way round it */
  const far=sg.items.length&&sg.items[0].km>3,x=$('#sugx');x.style.display=note?'none':'block';
- x.innerHTML=(far?`<div class="sub" style="margin-bottom:8px">The nearest one I know is ${fmtD(sg.items[0].km)} away. A closer one may be missing from the free map data.</div>`:'')
+ showFrom();x.innerHTML=(far?`<div class="sub" style="margin-bottom:8px">The nearest one I know is ${fmtD(sg.items[0].km)} away. A closer one may be missing from the free map data.</div>`:'')
   +`<div class="acts" style="margin:0"><button type="button" class="btn sm" id="bMine">Add a missing place</button><a class="btn sec sm" style="text-decoration:none;display:inline-flex;align-items:center" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(sg.items[0]?.name||q)}">Check Google Maps</a></div>`;
  $('#sug').style.display='block';$('#chips').style.display='none';$('#q').setAttribute('aria-expanded','true');
  if(sg.at>=0){$('#q').setAttribute('aria-activedescendant','sg'+sg.at);$('#sg'+sg.at)?.scrollIntoView({block:'nearest'})}else $('#q').removeAttribute('aria-activedescendant')}
-function askSug(){const q=$('#q').value,o=start();clearTimeout(sg.t);if(q.trim().length<2||!o)return hideSug();const my=++sg.n;
+function askSug(){const q=$('#q').value,o=start();clearTimeout(sg.t);if(q.trim().length<2)return hideSug();
+ if(!o){hideSug();showFrom();return}const my=++sg.n;
  sg.t=setTimeout(async()=>{prep();if(sg.loading){sg.items=[];sg.at=-1;return showSug('Loading the places around you. The first time can take up to a minute…')}
   try{const r=await api('suggest',{q,lat:o.lat,lon:o.lon});if(my!==sg.n)return;if(!r.task)return hideSug();
    const own=myPlaces(r.items.slice(0,1).map(c=>c.name),r.task.title);
@@ -383,7 +388,7 @@ async function placeMine(p){const {head,task:it}=S.mineFor,name=$('#mineName')?.
  if(head)await add(head);snap();
  S.tasks.push({id:Date.now()+Math.random().toString(36).slice(2,5),title:name,q:name,place:name,cat:it?.cat||null,f:it?.f||null,before:it?.before??null,dur:it?.dur||15,st:'todo',cands:[m],pin:0,allow:1});
  await replan(`Added ${name}`)}
-$('#sugx').addEventListener('mousedown',e=>e.preventDefault());
+for(const x of ['#sugx','#sugf'])$(x).addEventListener('mousedown',e=>e.preventDefault());
 $('#sug').addEventListener('mousedown',e=>e.preventDefault());
 $('#sug').addEventListener('click',e=>{const g=e.target.closest('[data-forget]');if(g){const c=sg.items[+g.dataset.forget];mine=mine.filter(m=>m.lat!==c.lat||m.lon!==c.lon);saveMine();return askSug()}
  const li=e.target.closest('li[data-i]');if(li)pick(+li.dataset.i)});
@@ -393,6 +398,8 @@ $('#chips').onclick=e=>{if(e.target.classList.contains('chip')){$('#q').value=e.
 document.body.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
  if(b.dataset.a)act(b.dataset.a,b.dataset.id,b.dataset.i);
  else if(b.id==='bUse')locate(()=>replan('Start set to your location'));
+ else if(b.id==='bHere')locate(async()=>{await replan('Start set to your location');if($('#q').value)askSug()});
+ else if(b.id==='bSet'){hideSug();$('#q').blur();if(innerWidth<=820)$('#side').dataset.s='peek';S.picking=true;toast('Tap the map where you are.')}
  else if(b.id==='bGo')go();else if(b.id==='bRe'||b.id==='bRe2')replan('Re-planned from your current position and time');
  else if(b.id==='bSt'){S.picking=true;toast('Tap the map to set a new start point.');render()}
  else if(b.id==='bFixLoc'){S.user=null;if(meM){meM.remove();meM=null}S.picking=true;toast('Tap the map where you are.')}
@@ -404,7 +411,7 @@ $('#mCar').onclick=()=>{if(S.mode!=='car'){S.mode='car';replan('Switched to driv
 $('#grab').onclick=()=>{const s=$('#side'),o=['peek','mid','full'];s.dataset.s=o[(o.indexOf(s.dataset.s)+1)%3]};
 map.on('click',e=>{if(S.mineFor)return placeMine(e.latlng);
  if(S.pinFor){const k=S.tasks.find(x=>x.id===S.pinFor);S.pinFor=null;if(k){snap();k.cands=[{lat:e.latlng.lat,lon:e.latlng.lng,name:'Spot you marked',addr:'Set by you',oh:null,match:1},...k.cands.filter(c=>c.name!=='Spot you marked')];k.pin=0;k.ask=false;k.reason=null;replan(`Pinned “${k.title}” where you tapped`)}return}
- if((!start()||S.picking)&&!S.user){S.start={lat:e.latlng.lat,lon:e.latlng.lng};S.picking=false;replan('Start point set')}});
+ if((!start()||S.picking)&&!S.user){S.start={lat:e.latlng.lat,lon:e.latlng.lng};S.picking=false;replan('Start point set');if($('#q').value)askSug()}});
 /* five-second auto-hide: only secondary map controls, never while typing */
 let ht;const app=$('#map');function bump(){app.classList.remove('hide');clearTimeout(ht);ht=setTimeout(function chk(){if(document.activeElement&&document.activeElement.tagName==='INPUT')return bump();if(S.on&&S.plan?.stops.length)app.classList.add('hide')},5000)}
 ['click','touchstart','mousemove','keydown'].forEach(ev=>app.addEventListener(ev,bump,{passive:true}));bump();

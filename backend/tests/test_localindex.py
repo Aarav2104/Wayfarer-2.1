@@ -1,5 +1,5 @@
 """The place index: complete, instant, nearest first, and not fooled by badly placed listings. No network."""
-import asyncio, os, sys
+import asyncio, json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 import pytest
 from fastapi.testclient import TestClient
@@ -79,3 +79,60 @@ def test_suggest_endpoint_handles_a_list_of_errands(index):
         r = c.post('/api/suggest', json={'q': 'bank before 2 pm, mac d', 'lat': HERE[0], 'lon': HERE[1]}).json()
         assert r['head'] == 'bank before 2 pm' and r['items'][0]['name'] == "McDonald's"
         assert c.post('/api/suggest', json={'q': 'mac d', 'lat': 28.6, 'lon': 77.2}).json() == {'items': []}
+
+
+def use_extra(monkeypatch, tmp_path, *items):
+    f = tmp_path / 'extra.json'
+    f.write_text(json.dumps([{'address': 'Checked by hand', 'lon': HERE[1], **x} for x in items]))
+    monkeypatch.setattr(localindex, 'EXTRA', f)
+    localindex._synced.clear()
+
+
+def test_checked_places_fill_gaps_in_the_open_data(index, monkeypatch, tmp_path):
+    use_extra(monkeypatch, tmp_path, {'name': "McDonald's", 'brand': "McDonald's", 'category': 'fast_food_restaurant', 'lat': HERE[0] - .2 / 111.2})
+    for typed in ('mcd', 'magdi', 'can you find MACD for me'):
+        assert index(typed)[:2] == [("McDonald's", .2), ("McDonald's", .6)]
+
+
+def test_a_corrected_checked_place_replaces_the_old_one(index, monkeypatch, tmp_path):
+    for lat in (12.98, 12.99):
+        use_extra(monkeypatch, tmp_path, {'name': 'Zed Bakery', 'category': 'bakery', 'lat': lat})
+        assert [round(c['lat'], 3) for c in localindex.search('zed bakery', *HERE)] == [lat]
+
+
+def test_a_shop_in_both_lists_is_shown_once(index, monkeypatch, tmp_path):
+    use_extra(monkeypatch, tmp_path, {'name': 'HDFC Bank', 'category': 'bank_or_credit_union', 'lat': HERE[0] + .72 / 111.2})
+    assert [n for n, _ in index('hdfc bank')].count('HDFC Bank') == 1
+
+
+def test_real_shops_at_the_edge_of_a_wide_postcode_are_kept():
+    def at(name, km, code, addr, east=0):
+        return row(name, km, code=code, addr=addr, east=east)
+    town = [at(f'Town {i}', i / 10, '560049', 'Virgonagar Post') for i in range(40)]
+    edge = [at(f'Edge {i}', 12 + i / 10, '560049', 'City Mall, Lakeside') for i in range(6)]
+    other = [at(f'Far {i}', -14 + i / 10, '560051', 'Vasanth Nagar') for i in range(30)]
+    mistyped = at('KFC', 12.2, '560051', 'Mill Cross, Lakeside', .5)
+    misplaced = at('Pizza Hut', 12.3, '560051', 'Vasanth Nagar', .7)
+    kept = {r[1] for r in localindex.well_placed(town + edge + other + [mistyped, misplaced])}
+    assert 'KFC' in kept and 'Edge 3' in kept and 'Pizza Hut' not in kept
+
+
+def test_an_index_saved_under_older_rules_is_loaded_again(index):
+    assert localindex.ready(*HERE)
+    with localindex.closing(localindex._conn()) as c, c:
+        c.execute('pragma user_version=1')
+    localindex._synced.clear()
+    assert not localindex.ready(*HERE) and not localindex.search('hdfc bank', *HERE)
+
+
+def test_uncertain_listings_are_labelled_and_never_beat_confirmed_ones(index):
+    localindex.store([row("Girja's Kitchen", 1, 'restaurant', cf=.3, addr='Phase 1 Road'), row('HDFC Bank', .1, 'bank_or_credit_union', cf=.25)], *HERE)
+    got = asyncio.run(finder.suggest("girja's kitchen", *HERE))
+    assert got[0]['name'] == "Girja's Kitchen" and got[0]['addr'].startswith('Unconfirmed listing · Phase 1 Road')
+    assert asyncio.run(finder.suggest('hdfc bank', *HERE))[0]['km'] == .7
+    localindex.store([row('Lakme Salon', 9, 'hair_salon'), row('Lakme Salon for Him and Her in Mill Cross', .5, 'hair_salon', cf=.3),
+                      row('Lokum', 4, 'restaurant')], *HERE)
+    got = asyncio.run(finder.suggest('lakme salon', *HERE))
+    assert [c['km'] for c in got] == [.5, 9] and got[0]['addr'].startswith('Unconfirmed')
+    r = asyncio.run(finder.find("Girja's Kitchen", None, None, *HERE, 4000))
+    assert not r['sure'] and 'not sure' in r['note']
