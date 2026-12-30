@@ -136,3 +136,13 @@ def test_uncertain_listings_are_labelled_and_never_beat_confirmed_ones(index):
     assert [c['km'] for c in got] == [.5, 9] and got[0]['addr'].startswith('Unconfirmed')
     r = asyncio.run(finder.find("Girja's Kitchen", None, None, *HERE, 4000))
     assert not r['sure'] and 'not sure' in r['note']
+
+
+def test_a_fetched_file_is_indexed_in_batches(index, tmp_path, monkeypatch):
+    monkeypatch.setattr(localindex, '_expendable', lambda: None)
+    f = str(tmp_path / 'r.db')
+    with localindex.closing(localindex.sqlite3.connect(f)) as c, c:
+        c.execute('create table r(id, name, brand, cat, cf, addr, loc, ph, lat, lon, code)')
+        c.executemany('insert into r values(?,?,?,?,?,?,?,?,?,?,?)', [row(f'Corner Shop {chr(97 + n % 26)}{chr(97 + n // 26 % 26)}', n / 1000) for n in range(5200)])
+    assert localindex._index(f, *HERE) == 5200
+    assert localindex.search('corner shop ab', *HERE)[0]['name'] == 'Corner Shop ab'

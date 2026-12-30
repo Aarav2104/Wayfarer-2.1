@@ -1,7 +1,7 @@
 """Every shop and place around the user, kept in a local SQLite index, so that search is instant and complete.
 Source: Overture Maps "places" (open data: CDLA-Permissive-2.0, and Apache-2.0 for the Foursquare part). A square of about 33 km around the user is
 read once from the public dataset, then all searches there run locally. Only that square's corners leave the server."""
-import asyncio, collections, json, math, multiprocessing, os, re, sqlite3, statistics, time, zlib
+import asyncio, collections, json, math, multiprocessing, os, re, sqlite3, statistics, sys, tempfile, time, zlib
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -11,7 +11,9 @@ from . import places
 from .aliases import _skeleton, expand, form_starting, sounds_like
 
 CATALOG = 'https://stac.overturemaps.org/catalog.json'
-HALF, KEEP_KM, KEEP_DAYS, MAX_ROWS = 0.15, 9, 90, 1_200_000
+# A free Render server has 512 MB and a tenth of a processor, so it loads a smaller square.
+HALF = float(os.getenv('WAYFARER_AREA') or (0.08 if os.getenv('RENDER') else 0.15))
+KEEP_KM, KEEP_DAYS, MAX_ROWS = min(9, HALF * 61), 90, 1_200_000
 KINDS = {  # Overture category -> the OpenStreetMap kind the rest of the app uses
     'bank_or_credit_union': 'amenity=bank', 'atm': 'amenity=atm', 'pharmacy_and_drug_store': 'amenity=pharmacy', 'pharmacy': 'amenity=pharmacy',
     'drug_store': 'amenity=pharmacy', 'grocery_store': 'shop=supermarket', 'supermarket': 'shop=supermarket',
@@ -89,61 +91,72 @@ def well_placed(rows):
     """Drop listings whose position is wrong. Some are put on the city centre when their address could not be located,
     which would make a shop across town look like the nearest one. A listing far from the middle of its postcode is suspect,
     but postcodes at the edge of a city are wide and shops mistype them, so it stays if its surroundings agree with it."""
-    by_code, by_point = collections.defaultdict(list), collections.defaultdict(collections.Counter)
-    code = lambda r: re.sub(r'\s', '', r[10] or '')
-    point = lambda r: (round(r[8], 4), round(r[9], 4))
-    for r in rows:
-        if code(r):
-            by_code[code(r)].append((r[8], r[9]))
-        by_point[point(r)][code(r)] += 1
+    codes = [re.sub(r'\s', '', r[10] or '') for r in rows]
+    points = [(round(r[8], 4), round(r[9], 4)) for r in rows]
+    by_code, crowd = collections.defaultdict(list), collections.Counter(points)
+    piles = {p: collections.Counter() for p, n in crowd.items() if n >= 8}
+    for r, k, p in zip(rows, codes, points):
+        if k:
+            by_code[k].append((r[8], r[9]))
+        if p in piles:
+            piles[p][k] += 1
+    # a dumping spot, not a shopping mall: listings at one point that belong to many postcodes
+    dumps = {p for p, c in piles.items() if len(c) >= 4 and c.most_common(1)[0][1] < 0.6 * crowd[p]}
     area = {}
     for k, v in by_code.items():
         if len(v) >= 20:
             mid = statistics.median(p[0] for p in v), statistics.median(p[1] for p in v)
             area[k] = mid, min(6, max(2, 3 * statistics.median(places._km(mid, p) for p in v)))
-    astray = [code(r) in area and places._km(area[code(r)][0], (r[8], r[9])) > area[code(r)][1] for r in rows]
-    agrees = _surroundings(rows, code, point) if any(astray) else None
-    out = []
-    for r, far in zip(rows, astray):
-        here = by_point[point(r)]
-        if sum(here.values()) >= 8 and len(here) >= 4 and here.most_common(1)[0][1] < 0.6 * sum(here.values()):
-            continue  # a dumping spot, not a shopping mall: listings at one point that belong to many postcodes
-        if not far or agrees(r):
-            out.append(r)
-    return out
+    del by_code, crowd, piles
+    astray = [k in area and places._km(area[k][0], (r[8], r[9])) > area[k][1] for r, k in zip(rows, codes)]
+    agrees = _surroundings(rows, codes, points, astray) if any(astray) else None
+    return [r for n, r in enumerate(rows) if points[n] not in dumps and (not astray[n] or agrees(n))]
 
 
-def _surroundings(rows, code, point):
+LONG = re.compile(r'[a-z]{5,}')
+
+
+def _surroundings(rows, codes, points, astray):
     """A test for one listing: do others around it share its postcode, or does its address name a locality that is here?
     Listings at one point count once, so a pile of badly placed ones cannot vouch for each other."""
     cell = lambda p: (int(p[0] / .015), int(p[1] / .015))  # about 1.6 km
-    words = lambda r: {w for w in places.toks(r[5] or '') if len(w) >= 5 and w.isalpha()}
-    codes, coded, names, total, spots = (collections.Counter() for _ in range(5))
-    for k, c in {(code(r), point(r)) for r in rows if code(r)}:
-        codes[k, cell(c)] += 1
-        coded[cell(c)] += 1
-    for w, c in {(w, point(r)) for r in rows for w in words(r)}:
-        names[w, cell(c)] += 1
+    words = lambda r: set(LONG.findall((r[5] or '').lower()))
+    here, coded, names, total, spots = (collections.Counter() for _ in range(5))
+    for k, p in {(k, p) for k, p in zip(codes, points) if k}:
+        here[k, cell(p)] += 1
+        coded[cell(p)] += 1
+    asked = {w for r, far in zip(rows, astray) if far for w in words(r)}
+    for w, p in {(sys.intern(w), p) for r, p in zip(rows, points) for w in words(r) & asked}:
+        names[w, cell(p)] += 1
         total[w] += 1
-
-    spots.update(cell(c) for c in {point(r) for r in rows})
+    spots.update(cell(p) for p in set(points))
     every = sum(spots.values())
 
-    def agrees(r):
-        y, x = cell(point(r))
+    def agrees(n):
+        y, x = cell(points[n])
         near = [(y + i, x + j) for i in (-1, 0, 1) for j in (-1, 0, 1)]
-        same = sum(codes[code(r), c] for c in near)
+        same = sum(here[codes[n], c] for c in near)
         if same > 3 and same >= .05 * sum(coded[c] for c in near):
             return True
         usual = sum(spots[c] for c in near) / every  # how much of everything is here, so that busy centres prove nothing
-        shares = [sum(names[w, c] for c in near) / total[w] for w in words(r) if total[w] >= 5]
+        shares = [sum(names[w, c] for c in near) / total[w] for w in words(rows[n]) if total[w] >= 5]
         return any(s >= .5 or s >= .3 and s >= 10 * usual for s in shares)
     return agrees
 
 
 def store(rows, lat, lon):
     """rows: (id, name, brand, category, confidence, address, locality, phone, lat, lon, postcode)"""
-    rows = well_placed(rows)
+    return _save(lambda: iter(rows), lat, lon)
+
+
+def _save(read, lat, lon):
+    """`read` gives the rows afresh each time. They are read twice, so that a whole city never has to be in memory."""
+    slim = [(n, None, None, None, None, r[5], None, None, r[8], r[9], sys.intern(r[10] or '')) for n, r in enumerate(read())]
+    keep = bytearray(len(slim))
+    for r in well_placed(slim):
+        keep[r[0]] = 1
+    del slim
+    saved = 0
     with closing(_conn()) as c, c:
         if c.execute('select count(*) from p').fetchone()[0] > MAX_ROWS:
             _clear(c)
@@ -151,40 +164,63 @@ def store(rows, lat, lon):
         have = {g for g, in c.execute('select gid from p where lat between ? and ? and lon between ? and ?',
                                       (lat - HALF - .01, lat + HALF + .01, lon - HALF - .01, lon + HALF + .01))}
         n = c.execute('select max(0, coalesce(max(id),0)) from p').fetchone()[0]
-        words, ps, fs, seen = set(), [], [], {}
-        for gid, name, brand, cat, cf, addr, loc, ph, la, lo, _ in rows:
-            if gid in have or not name or cat == 'airport':  # airports here are mostly check-ins made elsewhere
+        words, ps, fs = set(), [], []
+
+        def flush():
+            c.executemany('insert or ignore into p values(?,?,?,?,?,?,?,?,?,?,?)', ps)
+            c.executemany('insert into f(rowid, words) values(?,?)', fs)
+            ps.clear(), fs.clear()
+        for k, (gid, name, brand, cat, cf, addr, loc, ph, la, lo, _) in enumerate(read()):
+            if not keep[k] or gid in have or not name or cat == 'airport':  # airports here are mostly check-ins made elsewhere
                 continue
             name, _, rest = name.partition('|')  # "Domino's Pizza | Magadi Road, Bangalore"
             name = name.strip()[:120]
-            if name not in seen:
-                ts = places.toks(name)
-                seen[name] = (ts, _skeleton(' '.join(ts)))
-                words.update(ts)
-            ts, sk = seen[name]
+            ts = places.toks(name)
             if not ts:
                 continue
+            words.update(ts)
             n += 1
+            saved += 1
             where = ', '.join(dict.fromkeys(x.strip() for x in (addr or rest, loc or '') if x and x.strip()))
-            ps.append((n, gid, name, where[:160], ph or '', _kind(cat), int(bool(brand)), cf, la, lo, sk))
+            ps.append((n, gid, name, where[:160], ph or '', _kind(cat), int(bool(brand)), cf, la, lo, _skeleton(' '.join(ts))))
             fs.append((n, ' '.join(ts + (places.toks(brand) if brand else []) + (cat or '').split('_'))))
-        c.executemany('insert or ignore into p values(?,?,?,?,?,?,?,?,?,?,?)', ps)
-        c.executemany('insert into f(rowid, words) values(?,?)', fs)
-        c.executemany('insert or ignore into words values(?,?)', [(w, _skeleton(w)) for w in words if len(w) > 2])
+            if len(ps) >= 5000:
+                flush()
+        flush()
+        c.executemany('insert or ignore into words values(?,?)', ((w, _skeleton(w)) for w in words if len(w) > 2))
         c.execute('insert into areas values(?,?,?)', (lat, lon, int(time.time())))
-    return len(ps)
+    return saved
 
 
-def _fetch(source, lat, lon):
-    """Runs in its own process, so its memory is returned afterwards."""
+def _expendable():
+    """On a small Linux server the website goes first: this helper gives way, and is the one stopped if memory runs out."""
+    if hasattr(os, 'nice'):
+        os.nice(15)
+    try:
+        Path('/proc/self/oom_score_adj').write_text('1000')
+    except OSError:
+        pass
+
+
+def _fetch(source, lat, lon, to):
+    """Copy the listings of one square from the public dataset into the file `to`, a few thousand at a time."""
     import duckdb
-    with duckdb.connect() as d:
-        d.execute("install httpfs; load httpfs; set s3_region='us-west-2'; set enable_progress_bar=false; set memory_limit='250MB'; set threads=2")
-        rows = d.execute(f"""select id, names.primary, brand.names.primary, basic_category, confidence, addresses[1].freeform, addresses[1].locality,
+    _expendable()
+    with duckdb.connect() as d, closing(sqlite3.connect(to)) as c, c:
+        c.execute('create table r(id, name, brand, cat, cf, addr, loc, ph, lat, lon, code)')
+        d.execute("install httpfs; load httpfs; set s3_region='us-west-2'; set enable_progress_bar=false; set memory_limit='150MB'; set threads=1; set preserve_insertion_order=false")
+        q = d.execute(f"""select id, names.primary, brand.names.primary, basic_category, confidence, addresses[1].freeform, addresses[1].locality,
             phones[1], bbox.ymin, bbox.xmin, addresses[1].postcode from read_parquet('{source}')
             where bbox.xmin between ? and ? and bbox.ymin between ? and ? and confidence >= 0.2
-            and coalesce(operating_status, 'open') <> 'permanently_closed'""", [lon - HALF, lon + HALF, lat - HALF, lat + HALF]).fetchall()
-    return store(rows, lat, lon)
+            and coalesce(operating_status, 'open') <> 'permanently_closed'""", [lon - HALF, lon + HALF, lat - HALF, lat + HALF])
+        while rows := q.fetchmany(4000):
+            c.executemany('insert into r values(?,?,?,?,?,?,?,?,?,?,?)', rows)
+
+
+def _index(file, lat, lon):
+    _expendable()
+    with closing(sqlite3.connect(file)) as c:
+        return _save(lambda: c.execute('select * from r order by rowid'), lat, lon)
 
 
 def ready(lat, lon):
@@ -220,11 +256,13 @@ async def _source(lat, lon):
 
 async def _load(lat, lon):
     source = await _source(lat, lon)
-    pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context('spawn'))
-    try:
-        return await asyncio.get_running_loop().run_in_executor(pool, _fetch, source, lat, lon)
-    finally:
-        pool.shutdown(wait=False)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        for job, args in ((_fetch, (source, lat, lon, f'{tmp}/r.db')), (_index, (f'{tmp}/r.db', lat, lon))):
+            pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context('spawn'))  # a new process each, so memory is returned
+            try:
+                await asyncio.get_running_loop().run_in_executor(pool, job, *args)
+            finally:
+                pool.shutdown(wait=False)
 
 
 async def ensure(lat, lon, wait=25):
@@ -234,7 +272,7 @@ async def ensure(lat, lon, wait=25):
     if ready(lat, lon):
         return True
     key = (round(lat / .05) * .05, round(lon / .05) * .05)
-    if time.time() < _failed.get(key, 0) or len(_busy) >= 2 and key not in _busy:
+    if time.time() < _failed.get(key, 0) or len(_busy) >= (1 if os.getenv('RENDER') else 2) and key not in _busy:
         return False
     if key not in _busy:
         _busy[key] = asyncio.ensure_future(_load(*key))
