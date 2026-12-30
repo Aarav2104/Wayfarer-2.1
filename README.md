@@ -8,7 +8,7 @@ Errand planner with a Python brain. Add tasks ("Bank before 2 pm, buy medicines,
     python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
     pip install -r requirements-dev.txt
     cd backend && uvicorn app.main:app --reload            # open http://localhost:8000
-    pytest                                                 # 74 tests
+    pytest                                                 # 98 tests
 
 ## Deploy (free): GitHub → Render
 1. Create an empty GitHub repo, then in this folder:

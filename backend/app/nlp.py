@@ -3,7 +3,7 @@ Model output is validated and never trusted: it can only fill a small fixed sche
 import json, os, re
 from datetime import date
 import httpx
-from .aliases import expand
+from .aliases import expand, only_brand
 from .finder import distinctive
 from .places import toks
 
@@ -32,7 +32,7 @@ CATS = [
     (r'\brailway|\btrain\b', 'Railway station', ['railway=station', 'railway=halt'], 10),
     (r'\bbus (?:stop|stand|station)', 'Bus stop', ['highway=bus_stop', 'amenity=bus_station'], 5),
     (r'\bairport\b', 'Airport', ['aeroway=aerodrome'], 30),
-    (r'\bburger|\bpizza|\bmc\s*-?donald|\bdomino|\bkfc\b|\bbiryani|\brestaurant|\b(?:lunch|dinner|breakfast)\b', 'Restaurant', ['amenity=restaurant', 'amenity=fast_food'], 45),
+    (r'\bburger|\bpizza|\bmc\s*-?donald|\bdomino|\bkfc\b|\bbiryani|\brestaurant|\bto eat\b|\bfood\b|\bhungry\b|\b(?:lunch|dinner|breakfast)\b', 'Restaurant', ['amenity=restaurant', 'amenity=fast_food'], 45),
     (r'\bcafe\b|\bcoffee\b', 'Cafe', ['amenity=cafe'], 30),
     (r'\bmall\b', 'Mall', ['shop=mall'], 60),
     (r'\bgym\b', 'Gym', ['leisure=fitness_centre'], 60),
@@ -58,7 +58,7 @@ def _minutes(h, m, ap):
 FILLER = re.compile(r'\b(?:u+h+|u+m+|hm+|please|kindly)\b,?\s*', re.I)
 LEAD = re.compile(r"^(?:(?:so|ok|okay|hey|hi|also|like|now|and|then|just|really|i|we|i'd|id|can|could|you|let'?s|lets)\s+)*"
                   r"(?:(?:want|need|wanna|have|like|would like|going|gonna)(?:\s+to)?\s+)?(?:just\s+)?", re.I)
-GO = re.compile(r"^(?:(?:go|get|head|drive|walk|travel|navigate|come)\s+(?:back\s+)?to|(?:take|bring|drop|guide)\s+me\s+(?:to|at)|"
+GO = re.compile(r"^(?:(?:go|get(?:\s+me)?|head|drive|walk|travel|navigate|come)\s+(?:back\s+)?to|(?:take|bring|drop|guide)\s+me\s+(?:to|at)|"
                 r"visit|reach|find(?:\s+me)?|search(?:\s+for)?|locate|show\s+me|where\s+is|directions?\s+(?:to|for)|route\s+to|go)\s+", re.I)
 NEAR = re.compile(r"\s*\b(?:(?:which\s+is\s+|that\s+is\s+|that's\s+)?(?:very\s+)?(?:near(?:est)?|close(?:st)?)(?:\s+to)?\s+(?:me|here|by|my\s+(?:location|place))|"
                   r"nearby|around\s+(?:me|here)|in\s+my\s+area)\b", re.I)
@@ -68,12 +68,20 @@ AREA = re.compile(r'^(.+?)\s+(?:in|at|on|near|beside|opposite|next to|close to)\
 # Words said around a place that are not part of its name: "tower 12 location", "the address of tower 12"
 SPOKEN = re.compile(r"\b(?:you\s+know|i\s+mean|actually|basically|like)\b,?\s*", re.I)
 ABOUT = re.compile(r"^(?:the\s+)?(?:exact\s+|current\s+)?(?:location|address|place|spot|directions?|route|way)\s+(?:of|for|to|called|named)\s+", re.I)
-TAIL = re.compile(r"(?:'s)?\s+(?:(?:exact\s+)?(?:location|address|place|spot|side)|(?:is\s+)?(?:located|situated)|right\s+now|now|today|asap|quickly|also|only)$", re.I)
+TAIL = re.compile(r"(?:'s)?,?\s+(?:for\s+(?:me|us|myself)|please|bro|bhai|yaar|sir|ma'?am|thanks|thank\s+you|if\s+(?:you\s+can|possible)|around(?:\s+here)?|there|is|are|(?:exact\s+)?(?:location|address|place|spot|side)|(?:is\s+)?(?:located|situated)|right\s+now|now|today|asap|quickly|also|only)$", re.I)
 WHY = re.compile(r"\s+(?:(?:which|that|it)\s+is\b.*|(?:for|to)\s+(?:(?:a|an|some|my|the)\s+)?(?:eat|have|buy|get|grab|meet|collect|pick|see|"
                  r"burgers?|pizzas?|food|lunch|dinner|breakfast|snacks?|coffee|tea|shopping|work|class|meeting)\b.*)$", re.I)
 ORIGIN = re.compile(r"^(?:(?:go|going)\s+)?from\s+.+?\s+to\s+(.+)$", re.I)
 WHERE_I_AM = re.compile(r"^(?:(?:so|like|right\s+now|currently|now)\s+)*(?:i\s*am|i'?m|we\s+are|we're)\s+(?:(?:like|right\s+now|currently|now|standing|sitting|staying)\s+)*(?:in|at|on|near|inside)\b", re.I)
 CRAVING = re.compile(r"^(?:eat|have|get|grab|buy|order)\s+(?:(?:a|an|some|the)\s+)?(burger|pizza|biryani|dosa|ice\s*cream|coffee|sandwich|momos?|shawarma|noodles|chicken)s?$", re.I)
+# "can you find ... for me", "where can I find ...", "is there any ... around": a request wrapped around the place.
+# The words are removed only if one of them really asks for something, so "The Body Shop" stays whole.
+ASK = re.compile(r"^(?:(?:can|could|would|will|do|does|you|u|please|kindly|just|i|i'?m|am|we|want|need|to|know|tell|show|give|me|us|find|out|search|for|looking|"
+                 r"searching|locate|suggest|recommend|where|what|what'?s|which|is|are|the|a|an|any|some|there|way|route|directions?|direct|navigate|"
+                 r"lead|send|get)\s+)+", re.I)
+ASKS = re.compile(r"\b(?:find|(?:show|give|tell|direct|navigate|lead|send|get)\s+(?:me|us)|where|search\w*|looking|know|suggest|recommend|locate|"
+                  r"is\s+there|are\s+there|way|route|directions?|what|which)\b", re.I)
+CALLED = re.compile(r"^(?:[\w']+\s+){1,4}(?:called|named|by\s+the\s+name(?:\s+of)?)\s+(.+)$", re.I)
 KIND = re.compile(r'^(?:the|a|an|any|some)\s+', re.I)
 
 
@@ -83,18 +91,26 @@ def understand(text):
     t = re.sub(r'\s+', ' ', SPOKEN.sub('', FILLER.sub('', text)) or text).strip(' .?!,')
     near = bool(NEAR.search(t))
     t = NEAR.sub('', t).strip(' .?!,')
-    t = LEAD.sub('', t, count=1) or t
+    if not re.match(r'just\s+(?!(?:i|go|take|want|find|show|need|get)\b)', t, re.I):  # "Just Bake" is a name
+        t = re.sub(r'^remind\s+me\s+to\s+', '', LEAD.sub('', t, count=1), flags=re.I) or t
     trip = ORIGIN.match(t)
     if trip:
         t = 'go to ' + LEAD.sub('', trip[1], count=1)
     go = GO.match(t)
     body = t[go.end():] if go else t
+    ask = ASK.match(t)
+    if not go and ask and ASKS.search(ask[0]) and t[ask.end():].strip():
+        go, body = True, t[ask.end():]
+    called = CALLED.match(body)
+    if called:
+        go, body = True, called[1]
     if ABOUT.match(body):
         go, body = True, ABOUT.sub('', body)
     if go:
         body = re.sub(r'\s+from\s+(?:here|my|the|tower|block|gate|hostel|home|office)\b.*$', '', body, flags=re.I) or body
     while TAIL.search(body):
         body = TAIL.sub('', body)
+    body = body.strip(' ,.?!')
     craving = CRAVING.match(body)
     if NEAREST.match(body):
         near, go, body = True, go or True, NEAREST.sub('', body)
@@ -110,6 +126,7 @@ def understand(text):
         m = AREA.match(place)
         if m:
             place, area = m[1], m[2]
+        place = only_brand(place, lambda rest: not distinctive(toks(rest)))
         if not distinctive(toks(place)):  # only a kind of place, e.g. "railway station"
             place = None if _cat(body) else place
     return {'title': title or text, 'place': place, 'area': area, 'near': near}

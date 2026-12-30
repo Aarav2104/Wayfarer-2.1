@@ -151,3 +151,37 @@ def test_nearest_mcdonalds_for_a_nickname(find):
 def test_burger_finds_a_burger_place_by_cuisine(find):
     r = find([P("Someone's Kitchen", .1), P('Truffles', .5, 'amenity=restaurant', alts=['burger'])], 'burger')
     assert r['cands'][0]['name'] == 'Truffles'
+
+
+@pytest.mark.parametrize('text,place', [
+    ('can you find MACD for me', "McDonald's"), ('where can I find MCD', "McDonald's"), ('is there any macd around here', "McDonald's"),
+    ('do you know where mac d is', "McDonald's"), ('direct me to a MACD restaurant', "McDonald's"),
+    ("I'm looking for a restaurant called Mugdi", 'Mugdi'), ('find megdi for me please', 'megdi'),
+    ('can you tell me the way to tower 12', 'tower 12'), ('get me to Cubbon Park', 'Cubbon Park'),
+    ('can you find a pharmacy for me', None), ('The Body Shop', 'Body Shop'), ('Just Bake', 'Just Bake'),
+])
+def test_only_the_place_is_taken_from_a_request(text, place):
+    assert [t['place'] for t in nlp.parse_rules(text)] == [place]
+
+
+@pytest.mark.parametrize('heard,name', [('Mugdi', "McDonald's"), ('MEGDI', "McDonald's"), ('star box', 'Starbucks'), ('kef see', 'KFC'), ('burger kin', 'Burger King')])
+def test_misheard_names(heard, name):
+    from app.aliases import sounds_like
+    assert sounds_like(heard)[0] == name
+
+
+@pytest.mark.parametrize('text', ['Zzyx Quorple', 'Lalbagh', 'Cubbon', 'Mysore Palace', 'Bowring'])
+def test_other_names_are_not_mistaken_for_a_brand(text):
+    from app.aliases import sounds_like
+    assert sounds_like(text) == []
+
+
+def test_misheard_word_is_offered_as_a_suggestion_not_assumed(find):
+    r = find([P("McDonald's", 2, 'amenity=fast_food'), P("McDonald's", .6, 'amenity=fast_food'), P('General Store', .1)], 'Mugdi')
+    assert not r['sure'] and [c['name'] for c in r['cands']] == ["McDonald's"] and r['cands'][0]['lat'] < HERE[0] + .006
+    assert "Are you talking about McDonald's?" in r['note']
+
+
+def test_a_real_place_with_that_name_wins_over_a_suggestion(find):
+    r = find([P('Mugdi', .5), P("McDonald's", .2, 'amenity=fast_food')], 'Mugdi')
+    assert r['sure'] and r['cands'][0]['name'] == 'Mugdi'

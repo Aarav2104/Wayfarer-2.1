@@ -4,7 +4,7 @@ the same way: how well the words match (typos and initials allowed), then how ne
 import asyncio, math, time
 from difflib import SequenceMatcher
 from . import places
-from .aliases import expand
+from .aliases import expand, sounds_like
 
 LOCAL_KM, FAR_KM = 25, 400
 # Words that say what kind of place it is, not which one. They count less than the name itself.
@@ -12,7 +12,7 @@ GENERIC = set('''bank atm pharmacy medical medicals medicine medicines chemist h
 supermarket grocery groceries market post office petrol fuel pump bakery sweets railway train metro bus station stop stand
 airport park garden restaurant cafe coffee hotel temple mosque masjid church mall gym police school college university
 library cinema theatre salon road street st main cross nearest near branch junction central terminus
-tower block gate building wing phase sector hostel apartment apartments flat floor house villa t b'''.split())
+tower block gate building wing phase sector hostel apartment apartments flat floor house villa t b place food'''.split())
 ROAD = {'road', 'street', 'rd', 'marg', 'cross', 'main', 'lane', 'highway', 'flyover'}
 SAME = [{'st', 'saint'}, {'station', 'junction', 'jn', 'terminus', 'stn'}, {'mosque', 'masjid'}, {'centre', 'center'}, {'railway', 'train'},
         {'tower', 't'}, {'block', 'blk', 'b'}, {'building', 'bldg'}]
@@ -158,6 +158,27 @@ async def _area(area, lat, lon):
     return (res[0]['lat'], res[0]['lon']) if res else None
 
 
+NEAR_KINDS = ['amenity=restaurant', 'amenity=fast_food', 'amenity=cafe', 'shop=supermarket', 'shop=mall', 'shop=clothes', 'shop=electronics']
+
+
+async def _alike(heard, lat, lon):
+    """Places that sound like a word that matched nothing: the nearest one of each name, best guess first."""
+    try:
+        around = await asyncio.wait_for(places.by_category(NEAR_KINDS, lat, lon, 3000), 5)
+    except Exception:
+        around = []
+    out = []
+    for name in sounds_like(heard, {c['name'] for c in around}):
+        here = [c for c in around if c['name'] == name]
+        if not here:
+            got, *_ = await _gather([places._nominatim(name, lat, lon, True, 10), places._photon(name, lat, lon, 10)], 5)
+            here = [c for c in rank(places.toks(name), got, (lat, lon), True) if c['match'] >= 0.8]
+        best = min(here, key=lambda c: places._km((lat, lon), (c['lat'], c['lon'])), default=None)
+        if best:
+            out.append({**best, 'match': 0.7, 'km': round(places._km((lat, lon), (best['lat'], best['lon'])), 2), 'alike': name})
+    return out
+
+
 async def find(place, area, filters, lat, lon, radius, near=False, hints=None):
     """Returns {cands, sure, note}. `hints` is an optional async function giving other spellings of the query."""
     key = (place, area, tuple(filters or ()), round(lat, 3), round(lon, 3), radius, near)
@@ -186,25 +207,40 @@ async def find(place, area, filters, lat, lon, radius, near=False, hints=None):
     jobs += [places._nominatim(full, lat, lon, True), places._overpass_named(distinctive(ts) or ts, la, lo, 5000 if centre else 15000)]
     if filters:
         jobs.append(places.by_category(filters, la, lo, radius))
+    alike = []
     cands, failed, partial = await _gather(jobs, must=must, enough=lambda cs: is_sure(rank(ts, cs, (la, lo), near, filters, unplaced), limit))
     res = rank(ts, cands, (la, lo), near, filters, unplaced)
     if not res or res[0]['match'] < 0.8:  # nothing convincing nearby: other spellings, then farther away
         extra = [places._nominatim(full, lat, lon, False), places._photon(query, lat, lon, None)]
         extra += [places._photon(h, la, lo, LOCAL_KM) for h in (await hints(full) if hints else [])]
+        # The word may have been misheard or misspelled, so look for names that sound like it at the same time.
+        heard = ' '.join(distinctive(ts))
+        guess = asyncio.ensure_future(_alike(heard, la, lo)) if heard and not numbered(ts) else None
         more, failed2, _ = await _gather(extra)
         failed = failed and failed2
         res = rank(ts, cands + more, (la, lo), near, filters, unplaced)
         good = [r for r in res if r['match'] >= 0.8]
         res = good or [r for r in res if r['km'] <= LOCAL_KM]
-    if failed:
+        if guess:
+            try:
+                alike = await asyncio.wait_for(guess, 10)
+            except Exception:
+                alike = []
+    if res and res[0]['match'] >= 0.8 and res[0]['km'] <= limit:
+        alike = []
+    if failed and not alike:
         raise RuntimeError('all place sources failed')
     in_address = res and all(max((_sim(t, w) for w in places.toks(res[0].get('text', ''))), default=0) >= 0.9 for t in unplaced)
-    sure = bool(is_sure(res, limit) and in_address)
+    sure = bool(is_sure(res, limit) and in_address and not alike)
     note = None
     # Without the source that knows what is nearest, a shop some way off may not be the closest branch.
     doubt = partial and sure and res[0]['km'] > 1 and res[0].get('kind', '').startswith(('shop=', 'amenity='))
     sure = sure and not doubt
-    if not res:
+    if alike:
+        names = {places.norm(c['name']) for c in alike}
+        res = alike + [r for r in res if places.norm(r['name']) not in names]
+        note = f'I could not find “{typed}” near you. Are you talking about ' + ' or '.join(c['alike'] for c in alike) + '?'
+    elif not res:
         note = f'Could not find “{typed}”. Check the spelling, add the area or city, or use “Set on map”.'
     elif res[0]['km'] > LOCAL_KM:
         note = f'Nothing called “{typed}” was found nearby. The closest match is {round(res[0]["km"])} km away.'
