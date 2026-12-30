@@ -36,5 +36,5 @@ Limits are on by default: 60 API requests per minute per visitor (`WAYFARER_RATE
 ## Layout
 `backend/app` planner (OR-Tools), hours, places, nlp, webhours, store · `frontend/index.html` map and UI · `streamlit_landing` Streamlit front door.
 
-Data © OpenStreetMap contributors and Overture Maps Foundation (places index, loaded once per area into `places.db`; set `WAYFARER_PLACES=off` to turn it off). Free demo servers have fair-use limits. Times are estimates; check opening hours.
+Data © OpenStreetMap contributors and Overture Maps Foundation (places index, loaded once per area into `places.db`; set `WAYFARER_PLACES=off` to turn it off). New shops can be missing from both; “Add a missing place” saves one in the browser. Free demo servers have fair-use limits. Times are estimates; check opening hours.
 link: https://wayfarer-21-3zawd7cg2y97shr3a9exz2.streamlit.app/

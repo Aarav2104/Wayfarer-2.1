@@ -35,6 +35,7 @@ input:focus{border-color:#000;outline:none}
 #sug{list-style:none;margin:8px 0 0;padding:0;border:1.5px solid var(--line);border-radius:12px;overflow:hidden auto;max-height:min(420px,48vh);display:none}
 #sug li{padding:9px 14px;cursor:pointer;display:flex;gap:12px;align-items:center;justify-content:space-between;min-height:44px}
 #sug li+li{border-top:1px solid var(--line)}#sug li[aria-selected=true],#sug li:hover{background:var(--soft)}
+#sugx{display:none;margin-top:8px;padding:12px 14px;border-radius:12px;background:var(--cream)}#map.pick{cursor:crosshair}
 #sug .sub{display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden}#sug .km{white-space:nowrap;font-size:14px;font-weight:500}
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 4px}
 .chip{font:inherit;font-size:13px;border:0;background:var(--soft);border-radius:50px;padding:6px 12px;cursor:pointer;min-height:32px}
@@ -92,6 +93,7 @@ details summary{cursor:pointer;font-weight:500;padding:8px 0}
     <button class="btn" type="submit">Add</button>
    </form>
    <ul id="sug" role="listbox" aria-label="Matching places"></ul>
+   <div id="sugx"></div>
    <div class="chips" id="chips"></div>
   </div>
   <div id="scroll">
@@ -164,7 +166,19 @@ function compute(){
  return{stops,un}}
 
 /* ---- data: places, routes (all free, no key) ---- */
-async function findCands(t){try{const o=start(),r=await api('places',{f:t.f||null,q:t.q,cat:t.cat||'',place:t.place||null,area:t.area||null,near:!!t.near,lat:o.lat,lon:o.lon,radius:S.mode==='car'?4000:2000});
+/* places the user added because the free map data lacks them: kept in this browser, ranked by distance like any other */
+let mine=[];try{mine=JSON.parse(localStorage.getItem('nmiMine')||'[]')}catch(e){}
+const saveMine=()=>localStorage.setItem('nmiMine',JSON.stringify(mine));
+const plain=s=>String(s||'').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+/* mine that fit: named like a found place ("mcd" finds McDonald's), or starting with what was typed */
+function myPlaces(names,typed){const n=new Set(names.map(plain)),q=plain(typed),o=start();
+ return mine.filter(m=>hav(o,m)<25&&(n.has(plain(m.name))||(q.length>2&&plain(m.name).startsWith(q)))).map(m=>({...m,mine:1,km:hav(o,m)})).sort((a,b)=>a.km-b.km)}
+async function findCands(t){await findKnown(t);const o=start();
+ if(!t.place||t.area)return;const own=myPlaces(t.cands.slice(0,1).map(c=>c.name),t.place);if(!own.length)return;
+ if(t.ask&&!myPlaces([],t.place).length){t.cands=[...own,...t.cands];return} /* misheard: offer it first, still ask */
+ if(t.ask||!t.cands.length||own[0].km<=hav(o,t.cands[0])){t.cands=[...own,...t.cands];t.pin=0;t.ask=false;t.reason=null}
+ else{t.cands.push(...own)}}
+async function findKnown(t){try{const o=start(),r=await api('places',{f:t.f||null,q:t.q,cat:t.cat||'',place:t.place||null,area:t.area||null,near:!!t.near,lat:o.lat,lon:o.lon,radius:S.mode==='car'?4000:2000});
  t.cands=r.cands;t.reason=r.note||null;t.ask=!r.sure&&r.cands.length>0;t.allow=r.branches||0;t.pin=r.sure&&r.branches===1?0:null;return}catch(e){}
  await findCandsLocal(t);t.allow=0;t.pin=null;t.ask=(!!t.place||!t.f)&&t.cands.length>0;t.reason=t.ask?'Please check which one you meant.':null}
 /* places the planner may choose from: one the user picked, the branches of a chain, or any place of that kind */
@@ -331,18 +345,26 @@ async function go(){if(S.on){navigator.geolocation.clearWatch(wid);S.on=false;to
 $('#f').onsubmit=e=>{e.preventDefault();if(sg.at>=0)return pick(sg.at);const v=$('#q').value;$('#q').value='';hideSug();add(v)};
 /* ---- suggestions while typing, like a map's search box ---- */
 const sg={items:[],at:-1,n:0,t:0,ready:null,loading:null};
-function hideSug(){sg.n++;clearTimeout(sg.t);sg.items=[];sg.at=-1;$('#sug').style.display='none';$('#chips').style.display='';$('#q').setAttribute('aria-expanded','false');$('#q').removeAttribute('aria-activedescendant')}
+function hideSug(){sg.n++;clearTimeout(sg.t);sg.items=[];sg.at=-1;$('#sug').style.display=$('#sugx').style.display='none';$('#chips').style.display='';$('#q').setAttribute('aria-expanded','false');$('#q').removeAttribute('aria-activedescendant')}
 /* load the places around the start point once, so that searching there is instant */
 function prep(){const o=start();if(!o||sg.loading||(sg.ready&&hav(sg.ready,o)<3))return;sg.loading=o;
  api('area',{lat:o.lat,lon:o.lon}).then(r=>{sg.ready=r.ready?o:null},()=>{}).finally(()=>{sg.loading=null;if(document.activeElement===$('#q'))askSug()})}
 function showSug(note){const q=$('#q').value.trim();
- $('#sug').innerHTML=(note?`<li aria-disabled="true"><span class="sub">${esc(note)}</span></li>`:'')+sg.items.map((c,i)=>`<li role="option" id="sg${i}" data-i="${i}" aria-selected="${i===sg.at}"><span><b>${esc(c.name)}</b><span class="sub">${esc(c.addr||'')}</span></span><span class="km">${fmtD(c.km)}</span></li>`).join('')
+ $('#sug').innerHTML=(note?`<li aria-disabled="true"><span class="sub">${esc(note)}</span></li>`:'')+sg.items.map((c,i)=>`<li role="option" id="sg${i}" data-i="${i}" aria-selected="${i===sg.at}"><span><b>${esc(c.name)}</b><span class="sub">${esc(c.addr||'')}</span></span><span class="km">${fmtD(c.km)}${c.mine?` <button type="button" class="btn sec sm" data-forget="${i}" aria-label="Forget ${esc(c.name)}">Forget</button>`:''}</span></li>`).join('')
   +`<li role="option" id="sg${sg.items.length}" data-i="${sg.items.length}" aria-selected="${sg.at===sg.items.length}"><span class="sub">Search the map for “${esc(q)}”</span></li>`;
+ /* free map data has gaps: say so when the nearest is far, and offer a way round it */
+ const far=sg.items.length&&sg.items[0].km>3,x=$('#sugx');x.style.display=note?'none':'block';
+ x.innerHTML=(far?`<div class="sub" style="margin-bottom:8px">The nearest one I know is ${fmtD(sg.items[0].km)} away. A closer one may be missing from the free map data.</div>`:'')
+  +`<div class="acts" style="margin:0"><button type="button" class="btn sm" id="bMine">Add a missing place</button><a class="btn sec sm" style="text-decoration:none;display:inline-flex;align-items:center" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(sg.items[0]?.name||q)}">Check Google Maps</a></div>`;
  $('#sug').style.display='block';$('#chips').style.display='none';$('#q').setAttribute('aria-expanded','true');
  if(sg.at>=0){$('#q').setAttribute('aria-activedescendant','sg'+sg.at);$('#sg'+sg.at)?.scrollIntoView({block:'nearest'})}else $('#q').removeAttribute('aria-activedescendant')}
 function askSug(){const q=$('#q').value,o=start();clearTimeout(sg.t);if(q.trim().length<2||!o)return hideSug();const my=++sg.n;
  sg.t=setTimeout(async()=>{prep();if(sg.loading){sg.items=[];sg.at=-1;return showSug('Loading the places around you. The first time can take up to a minute…')}
-  try{const r=await api('suggest',{q,lat:o.lat,lon:o.lon});if(my!==sg.n)return;sg.items=r.items;sg.head=r.head;sg.task=r.task;sg.at=-1;r.items.length?showSug():hideSug()}catch(e){if(my===sg.n)hideSug()}},130)}
+  try{const r=await api('suggest',{q,lat:o.lat,lon:o.lon});if(my!==sg.n)return;if(!r.task)return hideSug();
+   const own=myPlaces(r.items.slice(0,1).map(c=>c.name),r.task.title);
+   sg.items=[...own,...r.items.filter(c=>!own.some(m=>plain(m.name)===plain(c.name)&&hav(m,c)<.15))];
+   if(own.length&&r.items.length&&plain(own[0].name)===plain(r.items[0].name))sg.items.sort((a,b)=>(plain(a.name)!==plain(own[0].name))-(plain(b.name)!==plain(own[0].name))||a.km-b.km);
+   sg.head=r.head;sg.task=r.task;sg.at=-1;showSug()}catch(e){if(my===sg.n)hideSug()}},130)}
 async function pick(i){const c=sg.items[i],v=$('#q').value,{items,head,task:it}=sg;$('#q').value='';hideSug();$('#q').blur();if(!c)return add(v);
  if(head)await add(head);snap();
  const same=items.filter(x=>x!==c&&x.name.toLowerCase()===c.name.toLowerCase());
@@ -351,8 +373,20 @@ async function pick(i){const c=sg.items[i],v=$('#q').value,{items,head,task:it}=
 $('#q').addEventListener('input',askSug);$('#q').addEventListener('focus',()=>{if($('#q').value)askSug()});
 $('#q').addEventListener('keydown',e=>{if($('#sug').style.display!=='block')return;const n=sg.items.length+1;
  if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();sg.at=e.key==='ArrowDown'?(sg.at+1)%n:(sg.at<=0?n-1:sg.at-1);showSug()}else if(e.key==='Escape')hideSug()});
+/* add a place the map data lacks: name it, then tap where it is */
+function addMine(){const q=$('#q').value,name=sg.items[0]?.name||sg.task?.title||q;S.mineFor={head:sg.head,task:sg.task};S.pinFor=null;S.picking=false;$('#q').value='';hideSug();$('#q').blur();
+ banner(`<b>Add a missing place</b><div class="sub" style="margin:4px 0 8px">Check the name, then tap the map exactly where it is. It will be remembered on this device.</div><input id="mineName" maxlength="80" aria-label="Name of the place" value="${esc(name)}"><div class="acts"><button class="btn sec sm" id="bMineNo">Cancel</button></div>`);
+ $('#banner').scrollIntoView({block:'nearest'});$('#map').classList.add('pick');const o=start();map.setView([o.lat,o.lon],14);if(innerWidth<=820)$('#side').dataset.s='mid';toast('Tap the map where the place is.')}
+function endMine(){S.mineFor=null;$('#map').classList.remove('pick');$('#banner').innerHTML=''}
+async function placeMine(p){const {head,task:it}=S.mineFor,name=$('#mineName')?.value.trim();if(!name)return toast('Type the name of the place first.');endMine();
+ const m={lat:p.lat,lon:p.lng,name,addr:'Added by you',oh:null,ph:''};mine=mine.filter(x=>!(plain(x.name)===plain(name)&&hav(x,m)<.15));mine.push(m);saveMine();
+ if(head)await add(head);snap();
+ S.tasks.push({id:Date.now()+Math.random().toString(36).slice(2,5),title:name,q:name,place:name,cat:it?.cat||null,f:it?.f||null,before:it?.before??null,dur:it?.dur||15,st:'todo',cands:[m],pin:0,allow:1});
+ await replan(`Added ${name}`)}
+$('#sugx').addEventListener('mousedown',e=>e.preventDefault());
 $('#sug').addEventListener('mousedown',e=>e.preventDefault());
-$('#sug').addEventListener('click',e=>{const li=e.target.closest('li[data-i]');if(li)pick(+li.dataset.i)});
+$('#sug').addEventListener('click',e=>{const g=e.target.closest('[data-forget]');if(g){const c=sg.items[+g.dataset.forget];mine=mine.filter(m=>m.lat!==c.lat||m.lon!==c.lon);saveMine();return askSug()}
+ const li=e.target.closest('li[data-i]');if(li)pick(+li.dataset.i)});
 $('#q').addEventListener('blur',()=>setTimeout(()=>{if(document.activeElement!==$('#q')&&$('#sug').style.display==='block')hideSug()},150));
 $('#chips').innerHTML=['Bank before 2 pm','Buy medicines','Groceries','Collect parcel','Buy decorations','Print a document'].map(t=>`<button type="button" class="chip">${t}</button>`).join('');
 $('#chips').onclick=e=>{if(e.target.classList.contains('chip')){$('#q').value=e.target.textContent;$('#q').focus()}};
@@ -362,12 +396,14 @@ document.body.addEventListener('click',e=>{const b=e.target.closest('button');if
  else if(b.id==='bGo')go();else if(b.id==='bRe'||b.id==='bRe2')replan('Re-planned from your current position and time');
  else if(b.id==='bSt'){S.picking=true;toast('Tap the map to set a new start point.');render()}
  else if(b.id==='bFixLoc'){S.user=null;if(meM){meM.remove();meM=null}S.picking=true;toast('Tap the map where you are.')}
+ else if(b.id==='bMine')addMine();else if(b.id==='bMineNo')endMine();
  else if(b.id==='bUndo')undo();
  else if(b.id==='bVoice')toggleVoice();
  else if(b.id==='bLoc')locate(()=>replan('Position updated'));else if(b.id==='bFit')fit(true)});
 $('#mCar').onclick=()=>{if(S.mode!=='car'){S.mode='car';replan('Switched to driving')}};$('#mFoot').onclick=()=>{if(S.mode!=='foot'){S.mode='foot';replan('Switched to walking')}};
 $('#grab').onclick=()=>{const s=$('#side'),o=['peek','mid','full'];s.dataset.s=o[(o.indexOf(s.dataset.s)+1)%3]};
-map.on('click',e=>{if(S.pinFor){const k=S.tasks.find(x=>x.id===S.pinFor);S.pinFor=null;if(k){snap();k.cands=[{lat:e.latlng.lat,lon:e.latlng.lng,name:'Spot you marked',addr:'Set by you',oh:null,match:1},...k.cands.filter(c=>c.name!=='Spot you marked')];k.pin=0;k.ask=false;k.reason=null;replan(`Pinned “${k.title}” where you tapped`)}return}
+map.on('click',e=>{if(S.mineFor)return placeMine(e.latlng);
+ if(S.pinFor){const k=S.tasks.find(x=>x.id===S.pinFor);S.pinFor=null;if(k){snap();k.cands=[{lat:e.latlng.lat,lon:e.latlng.lng,name:'Spot you marked',addr:'Set by you',oh:null,match:1},...k.cands.filter(c=>c.name!=='Spot you marked')];k.pin=0;k.ask=false;k.reason=null;replan(`Pinned “${k.title}” where you tapped`)}return}
  if((!start()||S.picking)&&!S.user){S.start={lat:e.latlng.lat,lon:e.latlng.lng};S.picking=false;replan('Start point set')}});
 /* five-second auto-hide: only secondary map controls, never while typing */
 let ht;const app=$('#map');function bump(){app.classList.remove('hide');clearTimeout(ht);ht=setTimeout(function chk(){if(document.activeElement&&document.activeElement.tagName==='INPUT')return bump();if(S.on&&S.plan?.stops.length)app.classList.add('hide')},5000)}
