@@ -47,7 +47,7 @@ def test_named_bank_beats_a_nearer_bank_and_its_atm(find):
 
 
 def test_nearest_branch_first_and_planner_may_use_any_branch(find):
-    r = find([P('Starbucks', 2), P('Starbucks', .4), P('Star Bazaar', .1)], 'Starbucks')
+    r = find([P('Starbucks', .8), P('Starbucks', .4), P('Star Bazaar', .1)], 'Starbucks')
     assert r['branches'] == 2 and r['cands'][0]['lat'] < r['cands'][1]['lat']
 
 

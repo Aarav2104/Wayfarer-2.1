@@ -8,7 +8,7 @@ Errand planner with a Python brain. Add tasks ("Bank before 2 pm, buy medicines,
     python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
     pip install -r requirements-dev.txt
     cd backend && uvicorn app.main:app --reload            # open http://localhost:8000
-    pytest                                                 # 98 tests
+    pytest                                                 # 111 tests
 
 ## Deploy (free): GitHub → Render
 1. Create an empty GitHub repo, then in this folder:
@@ -36,5 +36,5 @@ Limits are on by default: 60 API requests per minute per visitor (`WAYFARER_RATE
 ## Layout
 `backend/app` planner (OR-Tools), hours, places, nlp, webhours, store · `frontend/index.html` map and UI · `streamlit_landing` Streamlit front door.
 
-Data © OpenStreetMap contributors. Free demo servers have fair-use limits. Times are estimates; check opening hours.
+Data © OpenStreetMap contributors and Overture Maps Foundation (places index, loaded once per area into `places.db`; set `WAYFARER_PLACES=off` to turn it off). Free demo servers have fair-use limits. Times are estimates; check opening hours.
 link: https://wayfarer-21-3zawd7cg2y97shr3a9exz2.streamlit.app/

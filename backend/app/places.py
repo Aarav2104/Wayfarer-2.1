@@ -37,17 +37,21 @@ async def _overpass(ql):
     return [_osm(e) for e in r.json().get('elements', []) if _pos(e)[0] is not None]
 
 
+async def _overpass_kind(f, lat, lon, radius):
+    if not all(FILTER.match(x) for x in f):
+        raise ValueError('bad filter')
+    parts = ''.join('nwr["%s"="%s"](around:%d,%f,%f);' % (*x.split('='), int(radius), lat, lon) for x in f)
+    return await _overpass(f'[out:json][timeout:15];({parts});out center tags 1500;')
+
+
 async def by_category(f, lat, lon, radius):
     """Every place of the given kinds within the radius, nearest first."""
     key = (tuple(f), round(lat, 3), round(lon, 3), radius)
     hit = _cache.get(key)
     if hit and time.time() - hit[0] < 600:
         return hit[1]
-    if not all(FILTER.match(x) for x in f):
-        raise ValueError('bad filter')
-    parts = ''.join('nwr["%s"="%s"](around:%d,%f,%f);' % (*x.split('='), int(radius), lat, lon) for x in f)
     try:
-        res = await _overpass(f'[out:json][timeout:15];({parts});out center tags 1500;')
+        res = await _overpass_kind(f, lat, lon, radius)
         keep = True
     except Exception:  # the others know the same places, but not their opening hours, so do not cache this
         keep = False

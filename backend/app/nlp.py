@@ -152,6 +152,13 @@ def _task(title, cat, before, dur=None, about=None):
             'dur': dur or d, 'before': before}
 
 
+def last_part(text):
+    """("bank before 2 pm, ", "mac d") for "bank before 2 pm, mac d": only the errand being typed gets suggestions."""
+    m = list(re.finditer(r'\s*(?:,|;|\band\b|\bthen\b)\s*', text, flags=re.I))
+    cut = m[-1] if m and text[m[-1].end():].strip() else None
+    return (text[:cut.start()], text[cut.end():]) if cut else ('', text)
+
+
 def parse_rules(text):
     tasks = []
     parts = [p.strip(' .') for p in re.split(r'\s*(?:,|;|\band\b|\bthen\b|\bso\b(?=\s+(?:i|take|go)\b))\s*', text, flags=re.I)]

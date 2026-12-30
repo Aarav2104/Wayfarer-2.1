@@ -32,6 +32,10 @@ h1 i:after{content:"";position:absolute;left:7px;top:5px;border:5px solid transp
 input{font:inherit;border:1.5px solid var(--line);border-radius:8px;padding:12px 14px;min-height:48px;width:100%;background:#fff;color:#000}
 input:focus{border-color:#000;outline:none}
 :focus-visible{outline:3px solid var(--route);outline-offset:2px}
+#sug{list-style:none;margin:8px 0 0;padding:0;border:1.5px solid var(--line);border-radius:12px;overflow:hidden auto;max-height:min(420px,48vh);display:none}
+#sug li{padding:9px 14px;cursor:pointer;display:flex;gap:12px;align-items:center;justify-content:space-between;min-height:44px}
+#sug li+li{border-top:1px solid var(--line)}#sug li[aria-selected=true],#sug li:hover{background:var(--soft)}
+#sug .sub{display:-webkit-box;-webkit-line-clamp:1;-webkit-box-orient:vertical;overflow:hidden}#sug .km{white-space:nowrap;font-size:14px;font-weight:500}
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 4px}
 .chip{font:inherit;font-size:13px;border:0;background:var(--soft);border-radius:50px;padding:6px 12px;cursor:pointer;min-height:32px}
 .block{border-radius:24px;padding:18px;margin:14px 0}
@@ -84,9 +88,10 @@ details summary{cursor:pointer;font-weight:500;padding:8px 0}
    <div class="row sp"><h1><i></i>Wayfarer</h1>
     <div class="seg" role="group" aria-label="Travel mode"><button id="mCar" aria-pressed="true">Drive</button><button id="mFoot" aria-pressed="false">Walk</button></div></div>
    <form id="f" class="row" style="margin-top:14px" autocomplete="off">
-    <input id="q" aria-label="Add a task" placeholder="Bank before 2 pm, buy medicines…" enterkeyhint="send">
+    <input id="q" aria-label="Add a task" placeholder="Bank before 2 pm, buy medicines…" enterkeyhint="send" role="combobox" aria-expanded="false" aria-controls="sug" aria-autocomplete="list">
     <button class="btn" type="submit">Add</button>
    </form>
+   <ul id="sug" role="listbox" aria-label="Matching places"></ul>
    <div class="chips" id="chips"></div>
   </div>
   <div id="scroll">
@@ -95,7 +100,7 @@ details summary{cursor:pointer;font-weight:500;padding:8px 0}
    <div id="banner"></div>
    <div id="list"></div>
    <div id="done"></div>
-   <p class="sub" style="margin-top:22px">Places, opening hours and routes come from OpenStreetMap contributors. Hours can be missing or outdated — check before you travel. Times are estimates.</p>
+   <p class="sub" style="margin-top:22px">Places come from OpenStreetMap contributors and Overture Maps Foundation; opening hours and routes from OpenStreetMap. Hours can be missing or outdated — check before you travel. Times are estimates.</p>
   </div>
  </aside>
  <main id="map" aria-label="Map">
@@ -190,7 +195,7 @@ let seq=0;
 async function replan(reason){
  if(!start()){render();return}
  const my=++seq;S.route=null;S.si=0;let r;try{r=await apiPlan()}catch(e){r=compute();toast('Planner server is offline. Using the simple built-in planner.')}
- if(my!==seq)return;S.plan=r;
+ if(my!==seq)return;S.plan=r;prep();save();render();draw(); /* show the stops now; the exact route follows */
  if(r.stops.length){try{const rt=await getRoute(r.stops,start());if(my!==seq)return;S.route=rt;let t=nowMin();r.stops.forEach((s,i)=>{const reach=t+rt.legs[i].duration/60;s.arr=s.wait?Math.max(reach,s.plannedArr):reach;if(s.wait)s.wait=s.arr-reach;s.dep=s.arr+(s.dur??s.k.dur);t=s.dep;
    s.late=s.k.before!=null&&s.dep>s.k.before;s.o=openAt(s.c.oh,s.arr);s.closed=s.o.open===false||(s.o.close!=null&&s.dep>s.o.close)})}
   catch(e){toast('Route service is busy. Showing estimated times for now.')}}
@@ -220,7 +225,8 @@ function act(a,id,i){const k=S.tasks.find(x=>x.id===id);if(!k)return;snap();
  if(a==='sethours'||a==='findhours'){const s=S.plan?.stops.find(x=>x.k===k);if(!s)return;
   if(a==='sethours'){const oh=parseHours($('#h-'+id)?.value||'');if(!oh)return toast('Use a format like 9:00-17:30.');s.c.oh=oh;s.c.ohSrc='you';return replan('Opening hours updated')}
   toast('Searching the web for opening hours…');return api('hours',{name:s.c.name,addr:s.c.addr||'',lat:s.c.lat,lon:s.c.lon}).then(r=>{if(r.oh){s.c.oh=r.oh;s.c.ohSrc='web';return replan('Opening hours found online — please verify')}toast(r.note||'No reliable hours found online. You can type them in.')}).catch(()=>toast('Web lookup is unavailable right now.'))}
- if(a==='use'){if(k.ask)$('#side').dataset.s='mid';k.pin=+i;k.ask=false;k.reason=null;return replan(`Using ${esc(k.cands[k.pin].name)} for “${esc(k.title)}”`)}
+ if(a==='use'){if(k.ask)$('#side').dataset.s='mid';k.pin=+i;const n=k.cands[k.pin].name,was=k.title;if(k.ask&&was.toLowerCase()===(k.place||'').toLowerCase())k.title=n; /* drop a misheard name */
+  k.ask=false;k.reason=null;return replan(k.title===was?`Using ${n} for “${was}”`:`Added ${n}`)}
  if(a==='retype'){S.tasks=S.tasks.filter(x=>x!==k);$('#q').value=k.title;$('#q').focus();$('#q').select();return replan(`Type “${k.title}” another way`)}
  if(a==='pinmap'){S.pinFor=id;S.undo=null;return toast('Tap the exact spot on the map.')}
  if(a==='swap'){const s=S.plan?.stops.find(x=>x.k===k);k.pin=((k.pin??s?.i??0)+1)%k.cands.length;return replan(`Switched “${k.title}” to ${esc(k.cands[k.pin].name)}`)}}
@@ -234,11 +240,13 @@ function draw(){lay.clearLayers();const P=S.plan;if(!P)return;
  if(S.route){const ll=S.route.geometry.coordinates.map(c=>[c[1],c[0]]);L.polyline(ll,{color:'#fff',weight:10,opacity:.95}).addTo(lay);L.polyline(ll,{color:'#2b59ff',weight:6}).addTo(lay)}
  else if(P.stops.length)L.polyline([[start().lat,start().lon],...P.stops.map(s=>[s.c.lat,s.c.lon])],{color:'#2b59ff',weight:4,dashArray:'6 8'}).addTo(lay);
  P.stops.forEach((s,i)=>mark(`<div class="mk ${i?'':'cur'}" title="${esc(s.c.name)}">${i+1}</div>`,[s.c.lat,s.c.lon],i?0:500).bindTooltip(esc(s.c.name)).addTo(lay));
- S.tasks.filter(k=>k.st==='done').forEach(k=>{const c=k.cands[k.pin??0];});
+ /* places offered in a question: tap one on the map to choose it */
+ P.un.filter(k=>k.ask).forEach(k=>k.cands.slice(0,6).forEach((c,j)=>L.circleMarker([c.lat,c.lon],{radius:9,color:'#fff',weight:3,fillColor:'#c2410c',fillOpacity:1}).bindTooltip(esc(c.name)+' · '+fmtD(hav(start(),c))).on('click',e=>{L.DomEvent.stopPropagation(e);act('use',k.id,j)}).addTo(lay)));
  if(!S.user){stM&&stM.remove();stM=start()?mark('<div class="st">S</div>',[start().lat,start().lon]).addTo(map):null}
  else if(stM){stM.remove();stM=null}
  fit(false)}
 function fit(force){const p=[];if(start())p.push([start().lat,start().lon]);S.plan?.stops.forEach(s=>p.push([s.c.lat,s.c.lon]));
+ S.plan?.un.filter(k=>k.ask).forEach(k=>k.cands.slice(0,4).forEach(c=>p.push([c.lat,c.lon])));
  if(p.length>1)map.fitBounds(p,{paddingTopLeft:[innerWidth>820?440:30,innerWidth>820?110:150],paddingBottomRight:[40,innerWidth>820?40:innerHeight*.5],maxZoom:16});
  else if(p.length&&(force||map.getZoom()<12))map.setView(p[0],15)}
 /* ---- voice guidance: browser text-to-speech (free, no key) ---- */
@@ -303,7 +311,7 @@ function setUser(p){const c=p.coords;S.user={lat:c.latitude,lon:c.longitude,acc:
  const ic=L.divIcon({html:`<div class="me ${hd?'h':''}" style="transform:rotate(${hd?c.heading:0}deg)"><i></i></div>`,className:'',iconSize:[24,24],iconAnchor:[12,12]});
  if(meM)meM.setIcon(ic).setLatLng([c.latitude,c.longitude]);else meM=L.marker([c.latitude,c.longitude],{icon:ic,zIndexOffset:900}).addTo(map)}
 function locate(cb){if(!navigator.geolocation)return toast('Location is not available here. Tap the map to set a start point.');
- navigator.geolocation.getCurrentPosition(p=>{setUser(p);map.setView([S.user.lat,S.user.lon],15);cb&&cb()},e=>toast(e.code===1?'Location is blocked. Tap the map to set a start point instead.':'Could not get your location. Tap the map to set a start point.'),{enableHighAccuracy:true,timeout:15000})}
+ navigator.geolocation.getCurrentPosition(p=>{setUser(p);map.setView([S.user.lat,S.user.lon],15);cb&&cb();if(S.user.acc>500)setTimeout(()=>banner(`<b>Your location is only accurate to about ${fmtD(S.user.acc/1000)}</b><div class="sub">Distances may be wrong. For better results use “Set exact start” and tap where you are.</div><div class="acts"><button class="btn sm" id="bFixLoc">Set exact start</button></div>`),1500)},e=>toast(e.code===1?'Location is blocked. Tap the map to set a start point instead.':'Could not get your location. Tap the map to set a start point.'),{enableHighAccuracy:true,timeout:15000})}
 let wid=null;
 function distToRoute(u){const g=S.route.geometry.coordinates;let m=1e9;const k=Math.cos(u.lat*Math.PI/180);
  for(let i=0;i<g.length-1;i++){const ax=g[i][0]*k,ay=g[i][1],bx=g[i+1][0]*k,by=g[i+1][1],px=u.lon*k,py=u.lat,dx=bx-ax,dy=by-ay,l=dx*dx+dy*dy;const t=l?Math.max(0,Math.min(1,((px-ax)*dx+(py-ay)*dy)/l)):0;m=Math.min(m,Math.hypot(px-ax-t*dx,py-ay-t*dy)*111.2)}return m}
@@ -320,7 +328,32 @@ async function go(){if(S.on){navigator.geolocation.clearWatch(wid);S.on=false;to
  if(innerWidth<=820)$('#side').dataset.s='peek';render();toast('Journey started. Location is used only while this page is open.')}
 
 /* ---- wiring ---- */
-$('#f').onsubmit=e=>{e.preventDefault();const v=$('#q').value;$('#q').value='';add(v)};
+$('#f').onsubmit=e=>{e.preventDefault();if(sg.at>=0)return pick(sg.at);const v=$('#q').value;$('#q').value='';hideSug();add(v)};
+/* ---- suggestions while typing, like a map's search box ---- */
+const sg={items:[],at:-1,n:0,t:0,ready:null,loading:null};
+function hideSug(){sg.n++;clearTimeout(sg.t);sg.items=[];sg.at=-1;$('#sug').style.display='none';$('#chips').style.display='';$('#q').setAttribute('aria-expanded','false');$('#q').removeAttribute('aria-activedescendant')}
+/* load the places around the start point once, so that searching there is instant */
+function prep(){const o=start();if(!o||sg.loading||(sg.ready&&hav(sg.ready,o)<3))return;sg.loading=o;
+ api('area',{lat:o.lat,lon:o.lon}).then(r=>{sg.ready=r.ready?o:null},()=>{}).finally(()=>{sg.loading=null;if(document.activeElement===$('#q'))askSug()})}
+function showSug(note){const q=$('#q').value.trim();
+ $('#sug').innerHTML=(note?`<li aria-disabled="true"><span class="sub">${esc(note)}</span></li>`:'')+sg.items.map((c,i)=>`<li role="option" id="sg${i}" data-i="${i}" aria-selected="${i===sg.at}"><span><b>${esc(c.name)}</b><span class="sub">${esc(c.addr||'')}</span></span><span class="km">${fmtD(c.km)}</span></li>`).join('')
+  +`<li role="option" id="sg${sg.items.length}" data-i="${sg.items.length}" aria-selected="${sg.at===sg.items.length}"><span class="sub">Search the map for “${esc(q)}”</span></li>`;
+ $('#sug').style.display='block';$('#chips').style.display='none';$('#q').setAttribute('aria-expanded','true');
+ if(sg.at>=0){$('#q').setAttribute('aria-activedescendant','sg'+sg.at);$('#sg'+sg.at)?.scrollIntoView({block:'nearest'})}else $('#q').removeAttribute('aria-activedescendant')}
+function askSug(){const q=$('#q').value,o=start();clearTimeout(sg.t);if(q.trim().length<2||!o)return hideSug();const my=++sg.n;
+ sg.t=setTimeout(async()=>{prep();if(sg.loading){sg.items=[];sg.at=-1;return showSug('Loading the places around you. The first time can take up to a minute…')}
+  try{const r=await api('suggest',{q,lat:o.lat,lon:o.lon});if(my!==sg.n)return;sg.items=r.items;sg.head=r.head;sg.task=r.task;sg.at=-1;r.items.length?showSug():hideSug()}catch(e){if(my===sg.n)hideSug()}},130)}
+async function pick(i){const c=sg.items[i],v=$('#q').value,{items,head,task:it}=sg;$('#q').value='';hideSug();$('#q').blur();if(!c)return add(v);
+ if(head)await add(head);snap();
+ const same=items.filter(x=>x!==c&&x.name.toLowerCase()===c.name.toLowerCase());
+ S.tasks.push({id:Date.now()+Math.random().toString(36).slice(2,5),title:it.f&&/^(buy|get|collect|pick|withdraw|deposit|pay|print|drop|return|meet|send|eat|have)\b/i.test(it.title)?it.title:c.name,q:c.name,place:c.name,cat:it.cat,f:it.f,before:it.before,dur:it.dur,st:'todo',cands:[c,...same],pin:0,allow:1});
+ await replan(`Added ${c.name}`)}
+$('#q').addEventListener('input',askSug);$('#q').addEventListener('focus',()=>{if($('#q').value)askSug()});
+$('#q').addEventListener('keydown',e=>{if($('#sug').style.display!=='block')return;const n=sg.items.length+1;
+ if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();sg.at=e.key==='ArrowDown'?(sg.at+1)%n:(sg.at<=0?n-1:sg.at-1);showSug()}else if(e.key==='Escape')hideSug()});
+$('#sug').addEventListener('mousedown',e=>e.preventDefault());
+$('#sug').addEventListener('click',e=>{const li=e.target.closest('li[data-i]');if(li)pick(+li.dataset.i)});
+$('#q').addEventListener('blur',()=>setTimeout(()=>{if(document.activeElement!==$('#q')&&$('#sug').style.display==='block')hideSug()},150));
 $('#chips').innerHTML=['Bank before 2 pm','Buy medicines','Groceries','Collect parcel','Buy decorations','Print a document'].map(t=>`<button type="button" class="chip">${t}</button>`).join('');
 $('#chips').onclick=e=>{if(e.target.classList.contains('chip')){$('#q').value=e.target.textContent;$('#q').focus()}};
 document.body.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
@@ -328,6 +361,7 @@ document.body.addEventListener('click',e=>{const b=e.target.closest('button');if
  else if(b.id==='bUse')locate(()=>replan('Start set to your location'));
  else if(b.id==='bGo')go();else if(b.id==='bRe'||b.id==='bRe2')replan('Re-planned from your current position and time');
  else if(b.id==='bSt'){S.picking=true;toast('Tap the map to set a new start point.');render()}
+ else if(b.id==='bFixLoc'){S.user=null;if(meM){meM.remove();meM=null}S.picking=true;toast('Tap the map where you are.')}
  else if(b.id==='bUndo')undo();
  else if(b.id==='bVoice')toggleVoice();
  else if(b.id==='bLoc')locate(()=>replan('Position updated'));else if(b.id==='bFit')fit(true)});

@@ -1,4 +1,4 @@
-import collections, os, time
+import asyncio, collections, os, time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -6,7 +6,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from . import finder, hours, nlp, places, planner, solver, store, webhours
+from . import finder, hours, localindex, nlp, places, planner, solver, store, webhours
 
 
 @asynccontextmanager
@@ -25,13 +25,14 @@ UID = r'^[A-Za-z0-9-]{16,64}$'  # random id made by the browser
 async def rate_limit(request: Request, call_next):
     path = request.url.path
     if path.startswith('/api/') and path != '/api/health':
+        typing = path == '/api/suggest'  # one request per few letters, answered locally
         ip = (request.headers.get('x-forwarded-for') or (request.client.host if request.client else 'x')).split(',')[0].strip()
         if len(HITS) > 5000:
             HITS.clear()
-        q, now = HITS[ip], time.time()
+        q, now = HITS[ip + ('t' if typing else '')], time.time()
         while q and now - q[0] > 60:
             q.popleft()
-        if len(q) >= int(os.getenv('WAYFARER_RATE_PER_MIN', '60')):
+        if len(q) >= int(os.getenv('WAYFARER_RATE_PER_MIN', '60')) * (5 if typing else 1):
             return JSONResponse({'detail': 'Too many requests. Please wait a minute.'}, status_code=429)
         q.append(now)
     return await call_next(request)
@@ -107,6 +108,50 @@ async def parse(r: ParseReq):
     return {'tasks': tasks, 'source': source}
 
 
+class SuggestReq(Pt):
+    q: str = Field(max_length=200)
+
+
+@app.post('/api/area')
+async def area(r: Pt):
+    """Load the places around a start point ahead of the first search."""
+    return {'ready': await localindex.ensure(r.lat, r.lon, 45)}
+
+
+@app.post('/api/suggest')
+async def suggest(r: SuggestReq):
+    """Places for the errand being typed, like the list under a map's search box."""
+    if len(r.q.strip()) < 2 or not localindex.ready(r.lat, r.lon):
+        return {'items': []}
+    head, last = nlp.last_part(r.q)
+    t = (nlp.parse_rules(last) or [None])[-1]
+    if not t:
+        return {'items': []}
+    if t['place'] and t['area']:  # "Apollo in Indiranagar" needs a lookup of the area, done on Add
+        return {'items': []}
+    return {'items': await finder.suggest(t['place'], r.lat, r.lon, t['f']), 'head': head,
+            'task': {k: t[k] for k in ('title', 'cat', 'f', 'before', 'dur')}}
+
+
+async def nearby(f, cat, lat, lon, radius):
+    """Places of a kind: the local index for completeness, OpenStreetMap for opening hours."""
+    mine = localindex.of_kind(f, lat, lon, radius / 1000) if await localindex.ensure(lat, lon) else []
+    if len(mine) < 3:
+        return await places.search(f, cat, lat, lon, radius)
+    if time.time() >= places._down.get('overpass', 0):
+        try:
+            for o in await asyncio.wait_for(places._overpass_kind(f, lat, lon, radius), 3):
+                twin = next((m for m in mine if places._km((m['lat'], m['lon']), (o['lat'], o['lon'])) < .15
+                             and finder.match(places.toks(m['name']), o['name'])[0] >= .7), None)
+                if twin:
+                    twin['oh'] = twin['oh'] or o['oh']
+        except asyncio.TimeoutError:
+            places._down['overpass'] = time.time() + 300
+        except Exception:
+            pass
+    return [{k: m[k] for k in ('lat', 'lon', 'name', 'addr', 'oh', 'ph')} for m in mine[:10]]
+
+
 @app.post('/api/places')
 async def find(r: PlaceReq):
     try:
@@ -114,7 +159,11 @@ async def find(r: PlaceReq):
         if named:
             return await finder.find(named, r.area, r.f, r.lat, r.lon, r.radius, r.near, nlp.place_queries)
         lat, lon = (await finder._area(r.area, r.lat, r.lon) if r.area else None) or (r.lat, r.lon)
-        cands = await places.search(r.f, r.cat, lat, lon, r.radius)
+        if r.cat == 'Airport':
+            found = [c for c in await places._nominatim('airport', r.lat, r.lon, True, 60) if c['kind'].startswith('aeroway')]
+            found.sort(key=lambda c: -c['importance'])
+            return {'cands': found[:6], 'sure': len(found) == 1, 'note': 'There is more than one near you.' if len(found) > 1 else None, 'branches': 0}
+        cands = await nearby(r.f, r.cat, lat, lon, r.radius)
         # Any pharmacy will do, but a journey starts from one particular station.
         which = r.cat in ('Railway station', 'Airport') and len(cands) > 1
         return {'cands': cands, 'sure': not which, 'note': 'There is more than one near you.' if which else None, 'branches': 0}
@@ -131,7 +180,8 @@ async def plan(r: PlanReq):
         tasks.append(planner.Task(t.id, t.title, dur, cands, t.before, t.pin))
     start = (r.start.lat, r.start.lon)
     nodes, _ = planner.build_nodes(r.now, tasks)
-    matrix = await places.osrm_table(planner.points(start, nodes), r.mode) if nodes else None
+    # One possible stop needs no comparison; the page fetches its exact route anyway.
+    matrix = await places.osrm_table(planner.points(start, nodes), r.mode) if len(nodes) > 1 else None
     return await solver.plan(start, r.now, tasks, r.mode, matrix)
 
 

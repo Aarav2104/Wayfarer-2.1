@@ -51,20 +51,18 @@ _POPULAR['KFC'] += ['kefsi', 'kayefsi']
 _POPULAR['Cafe Coffee Day'] += ['sisidi', 'coffee day']
 _POPULAR['DMart'] += ['dimart']
 _POPULAR['State Bank of India'] += ['esbiai', 'state bank']
-_SOUND = [(r'ph', 'f'), (r'x', 'ks'), (r'c(?=[eiy])', 's'), (r'[cqg]', 'k'), (r'ck', 'k'), (r'[zj]', 's'), (r'd', 't'), (r'b', 'p'), (r'[vw]', 'f'),
-          (r'[aeiouhy]', ''), (r'(.)\1+', r'\1')]
+_SOUND = str.maketrans(dict(zip('cqgzjdbvw', 'kkksstpff')) | dict.fromkeys('aeiouhy'))
+_REPEAT, _OTHER = re.compile(r'(.)\1+'), re.compile(r'[^a-z]')
 
 
 def _letters(s):
-    return re.sub(r'[^a-z]', '', s.lower())
+    return _OTHER.sub('', s.lower())
 
 
 def _skeleton(s):
     """Consonants only, with similar sounds merged: Mac D, Mugdi and Megdi all become "mkt"."""
-    s = _letters(s)
-    for a, b in _SOUND:
-        s = re.sub(a, b, s)
-    return s
+    s = _letters(s).replace('ph', 'f').replace('x', 'ks').replace('ce', 'se').replace('ci', 'si').replace('cy', 'sy')
+    return _REPEAT.sub(r'\1', s.translate(_SOUND))
 
 
 def sound(a, b):
@@ -85,3 +83,9 @@ def sounds_like(text, names=(), least=0.72, most=3):
     pool = {**{n: [n] for n in names if n}, **_POPULAR}
     scored = sorted(((max(sound(text, f) for f in forms), n) for n, forms in pool.items()), reverse=True)
     return [n for s, n in scored if s >= least][:most]
+
+
+def form_starting(text):
+    """While someone is still typing: "mac" may become "Mac D"."""
+    x = _letters(text)
+    return [n for n, forms in _POPULAR.items() if len(x) >= 3 and any(_letters(f).startswith(x) for f in forms)][:3]

@@ -3,8 +3,8 @@ the same way: how well the words match (typos and initials allowed), then how ne
 `sure` is False when the best match is doubtful, so the app can ask instead of guessing."""
 import asyncio, math, time
 from difflib import SequenceMatcher
-from . import places
-from .aliases import expand, sounds_like
+from . import localindex, places
+from .aliases import expand, form_starting, sounds_like
 
 LOCAL_KM, FAR_KM = 25, 400
 # Words that say what kind of place it is, not which one. They count less than the name itself.
@@ -91,6 +91,8 @@ def rank(ts, cands, origin, near=False, filters=None, area=()):
         kind = c.get('kind', '')
         if c.get('road') and not wants_road:
             sc -= 0.3
+        if c.get('index') and not kind.startswith(('shop=', 'amenity=')):
+            sc -= 0.15  # for landmarks, OpenStreetMap's position is the more reliable one
         if kind == 'amenity=atm' and 'atm' not in ts or kind.endswith(('=parking', '=bicycle_rental', '=motorcycle_parking')):
             sc -= 0.25  # not the place itself
         elif filters and kind not in filters:
@@ -164,10 +166,14 @@ NEAR_KINDS = ['amenity=restaurant', 'amenity=fast_food', 'amenity=cafe', 'shop=s
 async def _alike(heard, lat, lon):
     """Places that sound like a word that matched nothing: the nearest one of each name, best guess first."""
     try:
-        around = await asyncio.wait_for(places.by_category(NEAR_KINDS, lat, lon, 3000), 5)
+        around = [] if localindex.ready(lat, lon) else await asyncio.wait_for(places.by_category(NEAR_KINDS, lat, lon, 3000), 5)
     except Exception:
         around = []
     out = []
+    if localindex.ready(lat, lon):  # like a map app: several branches of each name it could be
+        for name, found in localindex.alike(heard, lat, lon):
+            out += [{**c, 'match': 0.7, 'km': round(places._km((lat, lon), (c['lat'], c['lon'])), 2), 'alike': name} for c in found]
+        return out
     for name in sounds_like(heard, {c['name'] for c in around}):
         here = [c for c in around if c['name'] == name]
         if not here:
@@ -177,6 +183,69 @@ async def _alike(heard, lat, lon):
         if best:
             out.append({**best, 'match': 0.7, 'km': round(places._km((lat, lon), (best['lat'], best['lon'])), 2), 'alike': name})
     return out
+
+
+def _ask(typed, guess):
+    return f'I could not find “{typed}” near you. Are you talking about ' + ' or '.join(dict.fromkeys(c['alike'] for c in guess)) + '?'
+
+
+async def _add_hours(ts, res, lat, lon):
+    """Opening hours come from OpenStreetMap, if it answers quickly."""
+    if time.time() < places._down.get('overpass', 0):
+        return
+    try:
+        for o in await asyncio.wait_for(places._overpass_named(distinctive(ts) or ts, lat, lon, 5000), 2.5):
+            for r in res[:10]:
+                if o['oh'] and places._km((o['lat'], o['lon']), (r['lat'], r['lon'])) < 0.15 and match(ts, o['name'])[0] >= 0.8:
+                    r['oh'] = r['oh'] or o['oh']
+    except asyncio.TimeoutError:
+        places._down['overpass'] = time.time() + 300  # do not make every search wait for it
+    except Exception:
+        pass
+
+
+async def suggest(place, lat, lon, filters=None, most=7):
+    """Suggestions while typing, from the local index only: nearest good matches, then names that sound like it."""
+    if not place:
+        found = localindex.of_kind(filters, lat, lon, 8, most) if filters else []
+        return [_item(c, (lat, lon)) for c in found]
+    ts = places.toks(expand(place))
+    good = [c for c in rank(ts, localindex.search(place, lat, lon, typing=True), (lat, lon), True, filters) if c['match'] >= 0.75]
+    good = localindex.distinct(good)
+    strong = good and good[0]['cover'] >= 0.5 and good[0]['match'] >= 0.9
+    other = [c for _, found in localindex.alike(' '.join(distinctive(ts)) or place, lat, lon, typing=True) for c in found] if len(good) < 4 or not strong else []
+    rows = good[:most] if strong else other[:most - 2] + good[:2] if other else good
+    if not strong:  # weak matches only add noise under good guesses
+        rows = other[:most] + [c for c in good if c['cover'] >= 0.5][:2] if other else good
+    maybe = localindex.alike(place, lat, lon, typing=True, most=1, each=3) if strong and 3 <= len(place) <= 4 and form_starting(place) else []
+    if maybe:  # "mac" is a cosmetics shop and also the start of "Mac D"
+        rows = maybe[0][1] + good[:4]
+    items = [_item(c, (lat, lon)) for c in localindex.distinct(rows)[:most]]
+    for name in {i['name'].lower() for i in items}:  # branches of one chain: nearest first
+        at = [n for n, i in enumerate(items) if i['name'].lower() == name]
+        for n, i in zip(at, sorted((items[n] for n in at), key=lambda i: i['km'])):
+            items[n] = i
+    return items
+
+
+def _item(c, origin):
+    return {k: c.get(k) for k in ('lat', 'lon', 'name', 'addr', 'oh', 'ph', 'kind')} | {'km': round(places._km(origin, (c['lat'], c['lon'])), 2)}
+
+
+def _answer(res, sure, note, reach, near):
+    """Branches of a chain come first, so the planner may pick between those that are about equally near."""
+    branches = 1
+    if sure:
+        first, kind = places.toks(res[0]['name']), res[0].get('kind') or ''
+        if reach is None:  # someone who names a shop expects the nearest one, not one across town
+            reach = res[0]['km'] * 1.3 + (0.2 if near else 0.5)
+        # Only shops and services have branches; a park and the metro stop named after it are different places.
+        same = [r for r in res if r is res[0] or kind.startswith(('shop=', 'amenity=')) and places.toks(r['name']) == first
+                and r['match'] >= 0.8 and r.get('kind') == kind and r['km'] <= reach][:8]
+        res = same + [r for r in res if r not in same]
+        branches = len(same)
+    return {'sure': sure, 'note': note, 'branches': branches, 'cands': [
+        {k: c.get(k) for k in ('lat', 'lon', 'name', 'addr', 'oh', 'ph', 'match')} for c in res[:10]]}
 
 
 async def find(place, area, filters, lat, lon, radius, near=False, hints=None):
@@ -195,11 +264,25 @@ async def find(place, area, filters, lat, lon, radius, near=False, hints=None):
     ts, (la, lo) = places.toks(place), centre or (lat, lon)
     unplaced = places.toks(area) if area and not centre else ()  # area not on the map: look for it in addresses
     full = f'{place}, {area}' if area else place
+    limit = NUMBERED_KM if numbered(ts) and not area else LOCAL_KM
+    mine = localindex.search(place, la, lo) if await localindex.ensure(la, lo) else []
+    if localindex.ready(la, lo) and not unplaced:
+        res = rank(ts, mine, (la, lo), near, filters)
+        if is_sure(res, limit) and res[0]['match'] >= 0.9 and res[0]['cover'] >= 0.6 and res[0]['kind'].startswith(('shop=', 'amenity=')):
+            await _add_hours(ts, res, la, lo)
+            out = _answer(res, True, None, 1.5 if centre else None, near)
+            _cache[key] = (time.time(), out)
+            return out
+        # Misheard: a well-known name sounds like it and nothing here is really called that. Ask at once.
+        heard = ' '.join(distinctive(ts))
+        if limit == LOCAL_KM and sounds_like(heard) and not (res and res[0]['match'] >= 0.8 and res[0]['cover'] >= 0.5):
+            guess = await _alike(heard, la, lo)
+            if guess:
+                return _answer(guess, False, _ask(typed, guess), None, near)
     jobs = [places._photon(query, la, lo, LOCAL_KM), places._photon(place, la, lo, 5),
             places._nominatim(place, la, lo, True, NUMBERED_KM if numbered(ts) else 5)]
     if filters:
         jobs.append(places._photon(place, la, lo, 5, filters))
-    limit = NUMBERED_KM if numbered(ts) and not area else LOCAL_KM
     if limit == NUMBERED_KM:
         near = True
         jobs.append(places._photon(place, la, lo, NUMBERED_KM))
@@ -208,7 +291,9 @@ async def find(place, area, filters, lat, lon, radius, near=False, hints=None):
     if filters:
         jobs.append(places.by_category(filters, la, lo, radius))
     alike = []
-    cands, failed, partial = await _gather(jobs, must=must, enough=lambda cs: is_sure(rank(ts, cs, (la, lo), near, filters, unplaced), limit))
+    cands, failed, partial = await _gather(jobs, must=must, enough=lambda cs: is_sure(rank(ts, mine + cs, (la, lo), near, filters, unplaced), limit))
+    cands = mine + cands
+    failed = failed and not mine
     res = rank(ts, cands, (la, lo), near, filters, unplaced)
     if not res or res[0]['match'] < 0.8:  # nothing convincing nearby: other spellings, then farther away
         extra = [places._nominatim(full, lat, lon, False), places._photon(query, lat, lon, None)]
@@ -234,12 +319,12 @@ async def find(place, area, filters, lat, lon, radius, near=False, hints=None):
     sure = bool(is_sure(res, limit) and in_address and not alike)
     note = None
     # Without the source that knows what is nearest, a shop some way off may not be the closest branch.
-    doubt = partial and sure and res[0]['km'] > 1 and res[0].get('kind', '').startswith(('shop=', 'amenity='))
+    doubt = partial and not mine and sure and res[0]['km'] > 1 and res[0].get('kind', '').startswith(('shop=', 'amenity='))
     sure = sure and not doubt
     if alike:
         names = {places.norm(c['name']) for c in alike}
         res = alike + [r for r in res if places.norm(r['name']) not in names]
-        note = f'I could not find “{typed}” near you. Are you talking about ' + ' or '.join(c['alike'] for c in alike) + '?'
+        note = _ask(typed, alike)
     elif not res:
         note = f'Could not find “{typed}”. Check the spelling, add the area or city, or use “Set on map”.'
     elif res[0]['km'] > LOCAL_KM:
@@ -252,20 +337,7 @@ async def find(place, area, filters, lat, lon, radius, near=False, hints=None):
         note = f'“{area}” was not found on the map, so please check which one you meant.'
     elif not sure:
         note = f'No exact match for “{typed}”. Did you mean one of these?' if res[0]['match'] < 0.8 else f'Several places match “{typed}”.'
-    # Same-name branches (a chain) come first, so the planner may pick whichever fits the route.
-    branches = 1
-    if sure:
-        first = places.toks(res[0]['name'])
-        # Only shops and services have branches; a park and the metro stop named after it are different places.
-        # Stay close to what was asked: "near me" and a named area leave the planner little freedom.
-        reach = 0 if unplaced else 1.5 if centre else max(1 if near else 2.5, res[0]['km'] * 1.5)
-        chain = res[0].get('kind', '').startswith(('shop=', 'amenity='))
-        same = [r for r in res if r is res[0] or chain and places.toks(r['name']) == first and r['match'] >= 0.8
-                and r.get('kind') == res[0]['kind'] and r['km'] <= reach][:8]
-        res = same + [r for r in res if r not in same]
-        branches = len(same)
-    out = {'sure': sure, 'note': note, 'branches': branches, 'cands': [
-        {k: c.get(k) for k in ('lat', 'lon', 'name', 'addr', 'oh', 'ph', 'match')} for c in res[:10]]}
+    out = _answer(res, sure, note, 0 if unplaced else 1.5 if centre else None, near)
     if not partial:
         _cache[key] = (time.time(), out)
     return out
