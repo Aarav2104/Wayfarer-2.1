@@ -6,7 +6,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from . import hours, nlp, places, planner, solver, store, webhours
+from . import finder, hours, nlp, places, planner, solver, store, webhours
 
 
 @asynccontextmanager
@@ -69,6 +69,9 @@ class PlanReq(BaseModel):
 class PlaceReq(BaseModel):
     f: list[str] | None = None
     q: str = Field('', max_length=120)
+    place: str | None = Field(None, max_length=120)
+    area: str | None = Field(None, max_length=120)
+    near: bool = False
     cat: str = ''
     lat: float
     lon: float
@@ -107,9 +110,14 @@ async def parse(r: ParseReq):
 @app.post('/api/places')
 async def find(r: PlaceReq):
     try:
-        if r.f:
-            return {'cands': await places.search(r.f, r.q, r.cat, r.lat, r.lon, r.radius)}
-        return {'cands': await places.search_named(r.q, await nlp.place_queries(r.q), r.lat, r.lon, r.radius)}
+        named = r.place or (None if r.f else r.q)
+        if named:
+            return await finder.find(named, r.area, r.f, r.lat, r.lon, r.radius, r.near, nlp.place_queries)
+        lat, lon = (await finder._area(r.area, r.lat, r.lon) if r.area else None) or (r.lat, r.lon)
+        cands = await places.search(r.f, r.cat, lat, lon, r.radius)
+        # Any pharmacy will do, but a journey starts from one particular station.
+        which = r.cat in ('Railway station', 'Airport') and len(cands) > 1
+        return {'cands': cands, 'sure': not which, 'note': 'There is more than one near you.' if which else None, 'branches': 0}
     except Exception as e:
         raise HTTPException(502, f'Place search unavailable: {type(e).__name__}')
 
@@ -119,7 +127,7 @@ async def plan(r: PlanReq):
     tasks = []
     for t in r.tasks:
         dur = store.estimate(r.uid, t.cat, t.dur) if t.cat else t.dur
-        cands = [planner.Cand(c.lat, c.lon, c.name, hours.open_intervals(c.oh, r.weekday)) for c in t.cands[:8]]
+        cands = [planner.Cand(c.lat, c.lon, c.name, hours.open_intervals(c.oh, r.weekday)) for c in t.cands[:12]]
         tasks.append(planner.Task(t.id, t.title, dur, cands, t.before, t.pin))
     start = (r.start.lat, r.start.lon)
     nodes, _ = planner.build_nodes(r.now, tasks)

@@ -6,7 +6,7 @@ import httpx
 UA = {'User-Agent': 'Wayfarer/2.1 (%s)' % os.getenv('WAYFARER_CONTACT', 'student project')}
 OVERPASS = 'https://overpass-api.de/api/interpreter'
 NOMINATIM = 'https://nominatim.openstreetmap.org/search'
-_cache, _lock = {}, asyncio.Lock()
+_cache, _lock, _last = {}, asyncio.Lock(), [0.0]
 FILTER = re.compile(r'^[a-z_]+=[a-z_]+$')
 
 
@@ -16,38 +16,86 @@ def _km(a, b):
     return 12742 * math.asin(math.sqrt(x))
 
 
-async def search(f, q, cat, lat, lon, radius):
-    if not f:
-        return await search_named(q, [], lat, lon, radius)
-    key = (tuple(f or ()), '' if f else q, round(lat, 3), round(lon, 3), radius)
+_down = {}  # server -> time until which it is skipped
+
+
+def _check(server):
+    if time.time() < _down.get(server, 0):
+        raise RuntimeError(f'{server} is unavailable')
+
+
+async def _overpass(ql):
+    """After a connection failure, skip Overpass for a minute so that searches stay quick."""
+    _check('overpass')
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20, connect=4), headers=UA) as c:
+            r = await c.post(OVERPASS, data={'data': ql})
+    except httpx.TransportError:
+        _down['overpass'] = time.time() + 60
+        raise
+    r.raise_for_status()
+    return [_osm(e) for e in r.json().get('elements', []) if _pos(e)[0] is not None]
+
+
+async def by_category(f, lat, lon, radius):
+    """Every place of the given kinds within the radius, nearest first."""
+    key = (tuple(f), round(lat, 3), round(lon, 3), radius)
     hit = _cache.get(key)
     if hit and time.time() - hit[0] < 600:
         return hit[1]
-    out = []
-    async with httpx.AsyncClient(timeout=25, headers=UA) as c:
-        if f:
-            parts = ''
-            for item in f:
-                if not FILTER.match(item):
-                    raise ValueError('bad filter')
-                k, v = item.split('=')
-                parts += f'nwr["{k}"="{v}"](around:{int(radius)},{lat},{lon});'
-            r = await c.post(OVERPASS, data={'data': f'[out:json][timeout:20];({parts});out center tags 80;'})
-            r.raise_for_status()
-            for e in r.json().get('elements', []):
-                tg, la, lo = e.get('tags', {}), e.get('lat', e.get('center', {}).get('lat')), e.get('lon', e.get('center', {}).get('lon'))
-                if la is None:
-                    continue
-                out.append({'lat': la, 'lon': lo, 'name': tg.get('name') or tg.get('brand') or f'{cat} (unnamed)',
-                            'addr': tg.get('addr:street') or tg.get('addr:suburb') or '', 'oh': tg.get('opening_hours'),
-                            'ph': tg.get('phone') or tg.get('contact:phone') or ''})
-    seen, res = set(), []
-    for c in sorted(out, key=lambda c: _km((lat, lon), (c['lat'], c['lon']))):
-        k = (c['name'], round(c['lat'], 3), round(c['lon'], 3))
-        if k not in seen:
-            seen.add(k)
-            res.append(c)
-    _cache[key] = (time.time(), res[:10])
+    if not all(FILTER.match(x) for x in f):
+        raise ValueError('bad filter')
+    parts = ''.join('nwr["%s"="%s"](around:%d,%f,%f);' % (*x.split('='), int(radius), lat, lon) for x in f)
+    try:
+        res = await _overpass(f'[out:json][timeout:15];({parts});out center tags 1500;')
+        keep = True
+    except Exception:  # the others know the same places, but not their opening hours, so do not cache this
+        keep = False
+        try:
+            res = await _photon_near(f, lat, lon, radius)
+        except Exception:
+            res = [c for c in await _nominatim(f[0].split('=')[1].replace('_', ' '), lat, lon, True, radius / 1000) if c['kind'] in f]
+    res.sort(key=lambda c: _km((lat, lon), (c['lat'], c['lon'])))
+    if keep:
+        _cache[key] = (time.time(), res)
+    return res
+
+
+def _pos(e):
+    c = e.get('center', {})
+    return e.get('lat', c.get('lat')), e.get('lon', c.get('lon'))
+
+
+def _osm(e):
+    tg, (la, lo) = e.get('tags', {}), _pos(e)
+    return {'lat': la, 'lon': lo, 'name': tg.get('name:en') or tg.get('name') or tg.get('brand') or '',
+            'addr': tg.get('addr:street') or tg.get('addr:suburb') or '', 'oh': tg.get('opening_hours'),
+            'ph': tg.get('phone') or tg.get('contact:phone') or '', 'road': 'highway' in tg and 'bus_stop' != tg['highway'],
+            'kind': _kind(tg), 'alts': [n for k in ('name', 'alt_name', 'short_name', 'old_name', 'official_name', 'brand', 'operator')
+                                        for n in tg.get(k, '').split(';') if n],
+            'text': ' '.join(tg.get(k, '') for k in ('addr:housename', 'addr:street', 'addr:suburb'))}
+
+
+def _kind(tg):
+    if tg.get('railway') == 'station' and tg.get('station') in ('subway', 'light_rail', 'monorail'):
+        return 'railway=subway'
+    return next((f'{k}={tg[k]}' for k in ('shop', 'amenity', 'railway', 'leisure', 'tourism', 'aeroway', 'public_transport',
+                                          'office', 'historic', 'building', 'highway', 'place') if k in tg), '')
+
+
+async def search(f, cat, lat, lon, radius):
+    """Nearest places of a kind ("buy medicines"). Looks farther out if there are none close by."""
+    for r in (radius, radius * 4):
+        seen, res = set(), []
+        for c in await by_category(f, lat, lon, r):
+            if cat == 'Railway station' and c['kind'] == 'railway=subway':
+                continue
+            k = (c['name'], round(c['lat'], 3), round(c['lon'], 3))
+            if k not in seen:
+                seen.add(k)
+                res.append({k: c[k] for k in ('lat', 'lon', 'addr', 'oh', 'ph')} | {'name': c['name'] or f'{cat} (unnamed)'})
+        if res:
+            break
     return res[:10]
 
 
@@ -68,101 +116,84 @@ async def osrm_table(pts, mode):
         return None
 
 
-# ---------- named places: several free sources, scored by how many words match, then by distance ----------
+# ---------- sources for named places; finder.py scores what they return ----------
 STOP = {'the', 'of', 'in', 'at', 'near', 'to', 'and', 'for', 'my', 'go', 'want', 'i', 'is'}
 
 
 def norm(s):
-    return re.sub(r'[^a-z0-9 ]', ' ', (s or '').lower().replace("'", '').replace('\u2019', ''))
+    return re.sub(r'[^\w ]|_', ' ', (s or '').lower().replace("'", '').replace('\u2019', '').replace('.', ''))
 
 
 def toks(q):
     return [w for w in norm(q).split() if w not in STOP]
 
 
-def score(ts, text):
-    words, hit = set(norm(text).split()), 0
-    for t in ts:
-        if t in words or (len(t) >= 3 and any(w.startswith(t) or (len(w) >= 3 and t.startswith(w)) for w in words)):
-            hit += 1
-    return hit / len(ts) if ts else 0.0
-
-
 async def _overpass_named(ts, lat, lon, radius):
     alt = '|'.join(t for t in ts if len(t) >= 3)
     if not alt:
         return []
-    ql = (f'[out:json][timeout:25];(nwr["name"~"{alt}",i](around:{int(radius)},{lat},{lon});'
-          f'nwr["alt_name"~"{alt}",i](around:{int(radius)},{lat},{lon}););out center tags 200;')
-    async with httpx.AsyncClient(timeout=30, headers=UA) as c:
-        r = await c.post(OVERPASS, data={'data': ql})
-    r.raise_for_status()
-    out = []
-    for e in r.json().get('elements', []):
-        tg, la, lo = e.get('tags', {}), e.get('lat', e.get('center', {}).get('lat')), e.get('lon', e.get('center', {}).get('lon'))
-        if la is None:
-            continue
-        out.append({'lat': la, 'lon': lo, 'name': tg.get('name') or tg.get('alt_name') or 'Unnamed place',
-                    'addr': tg.get('addr:street') or '', 'oh': tg.get('opening_hours'),
-                    'text': ' '.join(tg.get(k, '') for k in ('name', 'alt_name', 'short_name', 'addr:housename', 'operator'))})
-    return out
+    near = f'(around:{int(radius)},{lat},{lon})'
+    ql = (f'[out:json][timeout:15];(nwr["name"~"{alt}",i][!"highway"]{near};'
+          f'nwr["alt_name"~"{alt}",i][!"highway"]{near};nwr["short_name"~"{alt}",i][!"highway"]{near};);out center tags 400;')
+    return await _overpass(ql)
 
 
-async def _nominatim(q, lat, lon):
+def _box(lat, lon, km):
+    dy = km / 111
+    dx = dy / max(0.2, math.cos(math.radians(lat)))
+    return lon - dx, lat - dy, lon + dx, lat + dy
+
+
+async def _nominatim(q, lat, lon, nearby_only, km=25):
+    w, s, e, n = _box(lat, lon, km)
     async with _lock:  # policy: at most one request per second
-        async with httpx.AsyncClient(timeout=15, headers=UA) as c:
-            r = await c.get(NOMINATIM, params={'format': 'jsonv2', 'limit': 8, 'q': q,
-                                               'viewbox': f'{lon-.3},{lat+.3},{lon+.3},{lat-.3}'})
-        await asyncio.sleep(1.1)
+        wait = _last[0] + 1.1 - time.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _last[0] = time.time()
+        async with httpx.AsyncClient(timeout=8, headers=UA) as c:
+            r = await c.get(NOMINATIM, params={'format': 'jsonv2', 'limit': 40 if km < 25 else 10, 'q': q, 'accept-language': 'en',
+                                               'viewbox': f'{w},{n},{e},{s}', 'bounded': int(nearby_only)})
     r.raise_for_status()
     out = []
-    for e in r.json():
-        dn = e.get('display_name', '')
-        out.append({'lat': float(e['lat']), 'lon': float(e['lon']), 'name': e.get('name') or dn.split(',')[0],
-                    'addr': ','.join(dn.split(',')[1:3]), 'oh': None, 'text': dn})
+    for x in r.json():
+        dn = x.get('display_name', '')
+        out.append({'lat': float(x['lat']), 'lon': float(x['lon']), 'name': x.get('name') or dn.split(',')[0],
+                    'addr': ','.join(dn.split(',')[1:3]).strip(), 'oh': None, 'ph': '', 'text': dn,
+                    'kind': f"{x.get('category')}={x.get('type')}", 'road': x.get('category') == 'highway', 'importance': float(x.get('importance') or 0)})
     return out
 
 
-async def _photon(q, lat, lon):
-    async with httpx.AsyncClient(timeout=12, headers=UA) as c:
-        r = await c.get('https://photon.komoot.io/api/', params={'q': q, 'lat': lat, 'lon': lon, 'limit': 8})
+async def _photon(q, lat, lon, within_km, kinds=()):
+    params = {'q': q, 'lat': lat, 'lon': lon, 'limit': 40 if within_km else 15, 'lang': 'en'}
+    if within_km:
+        params['bbox'] = '%f,%f,%f,%f' % _box(lat, lon, within_km)
+    if kinds:
+        params['osm_tag'] = [k.replace('=', ':') for k in kinds]
+    return await _photon_get('api/', params)
+
+
+async def _photon_near(kinds, lat, lon, radius):
+    """Nearest places of the given kinds."""
+    return await _photon_get('reverse', {'lat': lat, 'lon': lon, 'radius': max(1, round(radius / 1000)), 'limit': 40, 'lang': 'en',
+                                         'osm_tag': [k.replace('=', ':') for k in kinds]})
+
+
+async def _photon_get(path, params):
+    _check('photon')
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8, connect=4), headers=UA) as c:
+            r = await c.get('https://photon.komoot.io/' + path, params=params)
+    except httpx.TransportError:
+        _down['photon'] = time.time() + 60
+        raise
     r.raise_for_status()
     out = []
     for f in r.json().get('features', []):
         p, (lo, la) = f.get('properties', {}), f['geometry']['coordinates']
-        txt = ' '.join(str(p.get(k, '')) for k in ('name', 'street', 'district', 'city', 'state'))
-        out.append({'lat': la, 'lon': lo, 'name': p.get('name') or p.get('street') or 'Place',
-                    'addr': ', '.join(x for x in (p.get('street'), p.get('district') or p.get('city')) if x), 'oh': None, 'text': txt})
+        out.append({'lat': la, 'lon': lo, 'name': p.get('name') or ('' if path == 'reverse' else p.get('street') or 'Place'), 'oh': None, 'ph': '',
+                    'addr': ', '.join(x for x in (p.get('street'), p.get('district') or p.get('city')) if x),
+                    'text': ' '.join(str(p.get(k, '')) for k in ('street', 'locality', 'district', 'city', 'state')),
+                    'kind': f"{p.get('osm_key')}={p.get('osm_value')}",
+                    'road': p.get('osm_key') == 'highway' and p.get('osm_value') != 'bus_stop'})
     return out
-
-
-async def search_named(q, hints, lat, lon, radius):
-    key = ('n', q, tuple(hints), round(lat, 3), round(lon, 3))
-    hit = _cache.get(key)
-    if hit and time.time() - hit[0] < 600:
-        return hit[1]
-    ts, parts, variants = toks(q), [x.strip() for x in q.split(',') if x.strip()], []
-    for v in [q, *hints, ' '.join(parts[1:]) if len(parts) > 1 else '', ' '.join(parts[-2:]) if len(parts) > 2 else '']:
-        if v and v not in variants:
-            variants.append(v)
-    jobs = [_overpass_named(ts, lat, lon, max(radius, 3000)), _photon(q, lat, lon)] + [_nominatim(v, lat, lon) for v in variants[:3]]
-    got = await asyncio.gather(*jobs, return_exceptions=True)
-    if all(isinstance(g, Exception) for g in got):
-        raise RuntimeError('all place sources failed')
-    best = {}
-    for g in got:
-        if isinstance(g, Exception):
-            continue
-        for c in g:
-            sc = score(ts, c['name'] + ' ' + c['text'])
-            d = _km((lat, lon), (c['lat'], c['lon']))
-            k = (round(c['lat'], 4), round(c['lon'], 4))
-            if k not in best or sc > best[k]['match']:
-                best[k] = {'lat': c['lat'], 'lon': c['lon'], 'name': c['name'], 'addr': c['addr'], 'oh': c['oh'],
-                           'ph': '', 'match': round(sc, 2), 'rank': 100 * sc - min(d, 100) * 1.5}
-    res = sorted(best.values(), key=lambda c: -c['rank'])
-    res = [c for c in res if c['match'] > 0][:10] or res[:5]
-    for c in res:
-        c.pop('rank')
-    _cache[key] = (time.time(), res)
-    return res

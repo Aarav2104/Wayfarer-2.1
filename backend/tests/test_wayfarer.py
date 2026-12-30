@@ -82,7 +82,8 @@ def test_named_search_prefers_the_matching_place_near_you(monkeypatch):
     async def ph(*a): return [far]
     monkeypatch.setattr(places, '_overpass_named', o); monkeypatch.setattr(places, '_nominatim', n); monkeypatch.setattr(places, '_photon', ph)
     places._cache.clear()
-    r = asyncio.run(places.search_named("Block A, men's hostel, VIT", [], 12.97, 79.16, 3000))
+    from app import finder
+    r = asyncio.run(finder.find("Block A men's hostel VIT", None, None, 12.97, 79.16, 3000))["cands"]
     assert r[0]['name'] == "Men's Hostel A Block" and r[0]['match'] >= 0.75
 
 

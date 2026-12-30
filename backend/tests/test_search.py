@@ -1,0 +1,111 @@
+"""Finding the place a person named: reading the sentence, ranking, and asking when unsure. No network."""
+import asyncio, os, sys, time
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+import pytest
+from app import finder, nlp, places
+
+HERE = (12.97, 77.59)
+
+
+def P(name, km, kind='shop=yes', **k):
+    return {'lat': HERE[0] + km / 111.2, 'lon': HERE[1], 'name': name, 'addr': '', 'oh': None, 'ph': '', 'kind': kind, **k}
+
+
+@pytest.fixture
+def find(monkeypatch):
+    def run(near, place, area=None, filters=None, far=(), by_kind=()):
+        finder._cache.clear()
+        async def photon(q, la, lo, km, kinds=()): return list(near) if km else list(far)
+        async def nomi(q, la, lo, bounded, km=25): return list(near) if bounded else list(far)
+        async def named(*a): return []
+        async def kinds(*a): return list(by_kind)
+        for n, f in (('_photon', photon), ('_nominatim', nomi), ('_overpass_named', named), ('by_category', kinds)):
+            monkeypatch.setattr(places, n, f)
+        return asyncio.run(finder.find(place, area, filters, *HERE, 4000))
+    return run
+
+
+@pytest.mark.parametrize('text,place,area,near', [
+    ('I just want to go to Starbucks near me', 'Starbucks', None, True),
+    ('uh, take me to the nearest HDFC Bank', 'HDFC Bank', None, True),
+    ('I want to go to Cubbon Park', 'Cubbon Park', None, False),
+    ('buy medicines from Apollo Pharmacy', 'Apollo Pharmacy', None, False),
+    ('Apollo Pharmacy in Indiranagar', 'Apollo Pharmacy', 'Indiranagar', False),
+    ('State Bank of India on St Marks Road', 'State Bank of India', 'St Marks Road', False),
+    ('buy medicines', None, None, False),
+    ('go to the nearest pharmacy', None, None, True),
+    ('go to the railway station', None, None, False),
+])
+def test_reads_the_place_out_of_a_sentence(text, place, area, near):
+    u = nlp.understand(text)
+    assert (u['place'], u['area'], u['near']) == (place, area, near)
+
+
+def test_named_bank_beats_a_nearer_bank_and_its_atm(find):
+    r = find([P('Yes Bank', .1, 'amenity=bank'), P('HDFC Bank', .2, 'amenity=atm'), P('HDFC Bank', .6, 'amenity=bank')], 'HDFC bank', filters=['amenity=bank'])
+    assert r['sure'] and r['cands'][0]['name'] == 'HDFC Bank' and r['cands'][0]['lat'] > HERE[0] + .005 and r['branches'] == 1
+
+
+def test_nearest_branch_first_and_planner_may_use_any_branch(find):
+    r = find([P('Starbucks', 2), P('Starbucks', .4), P('Star Bazaar', .1)], 'Starbucks')
+    assert r['branches'] == 2 and r['cands'][0]['lat'] < r['cands'][1]['lat']
+
+
+@pytest.mark.parametrize('typed,name', [('apolo pharmacy', 'Apollo Pharmacy'), ('chinna swamy stadium', 'Chinnaswamy Stadium'),
+                                        ('CMC hospital', 'Christian Medical College Hospital'), ('st marks cathedral', "Saint Mark's Cathedral"),
+                                        ('SBI', 'State Bank of India')])
+def test_typos_initials_and_spelling_variants(find, typed, name):
+    r = find([P('Something Else', .1), P(name, 2, 'amenity=x')], typed)
+    assert r['sure'] and r['cands'][0]['name'] == name
+
+
+def test_junction_is_a_railway_station_but_its_parking_is_not(find):
+    r = find([P('Katpadi Station Two Wheeler parking', 1.8, 'amenity=parking'), P('Katpadi Junction', 2, 'railway=station')], 'Katpadi railway station')
+    assert r['sure'] and r['cands'][0]['name'] == 'Katpadi Junction'
+
+
+def test_street_named_after_a_far_place_is_not_the_place(find):
+    r = find([P('White Palace Hall', 11, text='Mysore Road')], 'Mysore Palace', far=[P('Mysore Palace', 126, 'tourism=attraction')])
+    assert not r['sure'] and r['cands'][0]['name'] == 'Mysore Palace' and '126 km away' in r['note']
+
+
+def test_asks_when_two_different_places_match_or_the_match_is_partial(find):
+    assert not find([P('Sapna Book House', 1), P('Sapna Book Mart', 1.1)], 'Sapna Book')['sure']
+    assert not find([P('SBH Mutual Fund Head Office', 1)], 'SBH')['sure']
+
+
+def test_unknown_place_is_not_replaced_by_something_random(find):
+    r = find([P('General Store', .1)], 'Zzyx Quorple Store')
+    assert r['cands'] == [] and 'Could not find' in r['note']
+
+
+def test_places_of_a_kind_still_work_when_overpass_is_down(monkeypatch):
+    async def down(ql): raise RuntimeError
+    async def near(kinds, la, lo, r): return [P('Far Pharmacy', 2, 'shop=chemist'), P('Near Pharmacy', 1, 'amenity=pharmacy')]
+    monkeypatch.setattr(places, '_overpass', down); monkeypatch.setattr(places, '_photon_near', near)
+    places._cache.clear()
+    assert [c['name'] for c in asyncio.run(places.search(['amenity=pharmacy'], 'Pharmacy', *HERE, 4000))] == ['Near Pharmacy', 'Far Pharmacy']
+
+
+def test_planner_stays_near_when_asked_for_near_me(find):
+    shops = [P('Starbucks', .4), P('Starbucks', .9), P('Starbucks', 4)]
+    assert find(shops, 'Starbucks')['branches'] == 2
+
+
+def test_says_so_when_a_closer_branch_may_be_missing(find, monkeypatch):
+    find([], 'x')
+    async def down(*a): raise RuntimeError
+    async def nomi(*a): return [P('HDFC Bank', 4, 'amenity=bank')]
+    monkeypatch.setattr(places, '_photon', down); monkeypatch.setattr(places, '_nominatim', nomi)
+    finder._cache.clear()
+    r = asyncio.run(finder.find('HDFC Bank', None, None, *HERE, 4000, True))
+    assert not r['sure'] and 'closer' in r['note'] and r['cands']
+
+
+def test_a_stuck_source_does_not_hold_up_a_clear_answer(find, monkeypatch):
+    find([], 'x')
+    async def stuck(*a): await asyncio.sleep(30)
+    async def ok(*a): return [P('Lalbagh', 3, 'leisure=garden')]
+    monkeypatch.setattr(places, '_overpass_named', stuck); monkeypatch.setattr(places, '_photon', ok)
+    finder._cache.clear(); t = time.time()
+    assert asyncio.run(finder.find('Lalbagh', None, None, *HERE, 4000))['sure'] and time.time() - t < 5
