@@ -1,14 +1,24 @@
 import collections, os, time
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from . import hours, nlp, places, planner, store, webhours
+from . import hours, nlp, places, planner, solver, store, webhours
 
-app = FastAPI(title='Wayfarer 2.1')
+
+@asynccontextmanager
+async def lifespan(_):
+    solver.start()
+    yield
+    solver.stop()
+
+
+app = FastAPI(title='Wayfarer 2.1', lifespan=lifespan)
 HITS = collections.defaultdict(collections.deque)
+UID = r'^[A-Za-z0-9-]{16,64}$'  # random id made by the browser
 
 
 @app.middleware('http')
@@ -48,6 +58,7 @@ class TaskIn(BaseModel):
 
 
 class PlanReq(BaseModel):
+    uid: str | None = Field(None, pattern=UID)
     start: Pt
     now: int = Field(ge=0, le=1440)
     weekday: int = Field(default_factory=lambda: datetime.now().weekday(), ge=0, le=6)
@@ -76,6 +87,7 @@ class HoursReq(BaseModel):
 
 
 class EventReq(BaseModel):
+    uid: str | None = Field(None, pattern=UID)
     kind: str
     cat: str | None = None
     dwell: int | None = None
@@ -106,13 +118,13 @@ async def find(r: PlaceReq):
 async def plan(r: PlanReq):
     tasks = []
     for t in r.tasks:
-        dur = store.estimate(t.cat, t.dur) if t.cat else t.dur
+        dur = store.estimate(r.uid, t.cat, t.dur) if t.cat else t.dur
         cands = [planner.Cand(c.lat, c.lon, c.name, hours.open_intervals(c.oh, r.weekday)) for c in t.cands[:8]]
         tasks.append(planner.Task(t.id, t.title, dur, cands, t.before, t.pin))
     start = (r.start.lat, r.start.lon)
     nodes, _ = planner.build_nodes(r.now, tasks)
     matrix = await places.osrm_table(planner.points(start, nodes), r.mode) if nodes else None
-    return planner.plan(start, r.now, tasks, r.mode, matrix)
+    return await solver.plan(start, r.now, tasks, r.mode, matrix)
 
 
 @app.post('/api/hours')
@@ -123,7 +135,7 @@ async def web_hours(r: HoursReq):
 @app.post('/api/event')
 def event(r: EventReq):
     if r.kind == 'done' and r.cat and r.dwell:
-        store.record(r.cat, r.dwell)
+        store.record(r.uid, r.cat, r.dwell)
     return {'ok': True}
 
 

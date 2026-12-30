@@ -122,6 +122,8 @@ const S=Object.assign({tasks:[],mode:'car',start:null},JSON.parse(localStorage.g
 Object.assign(S,{user:null,plan:null,route:null,si:0,on:false,undo:null,picking:false,off:0,lastRe:0,hint:null});
 const save=()=>localStorage.setItem('nmi',JSON.stringify({tasks:S.tasks,mode:S.mode,start:S.start}));
 const start=()=>S.user||S.start;
+/* random id for this browser: keeps learned visit times separate from other visitors */
+const uid=(()=>{const mk=()=>[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,'0')).join('');try{let u=localStorage.getItem('nmiId');if(!u)localStorage.setItem('nmiId',u=mk());return u}catch(e){return mk()}})();
 const nowMin=()=>{const d=new Date();return d.getHours()*60+d.getMinutes()};
 const fmt=m=>{m=Math.round(m);const h=Math.floor(m/60)%24,mi=m%60;return(h%12||12)+':'+String(mi).padStart(2,'0')+(h<12?' am':' pm')};
 const fmtD=k=>k<1?Math.round(k*100)*10+' m':k.toFixed(1)+' km';
@@ -151,7 +153,7 @@ function compute(){
     if(!best||sc<best.sc)best={k,i,c,arr,o,sc,urgent:slack<45&&lim<1e9,lim}}}
   const b=best;
   stops.push({k:b.k,i:b.i,c:b.c,arr:b.arr,dep:b.arr+b.k.dur,o:b.o,
-   late:b.k.before!=null&&b.arr>b.k.before,closed:b.o.open===false||(b.o.close!=null&&b.arr+b.k.dur>b.o.close),
+   late:b.k.before!=null&&b.arr+b.k.dur>b.k.before,closed:b.o.open===false||(b.o.close!=null&&b.arr+b.k.dur>b.o.close),
    why:b.urgent?'Early because '+(b.k.before!=null&&b.k.before<=(b.o.close??1e9)?'you need it done by '+fmt(b.k.before):'it closes at '+fmt(b.o.close)):'Nearest next stop'});
   t=b.arr+b.k.dur;pos=b.c;rem.splice(rem.indexOf(b.k),1)}
  return{stops,un}}
@@ -173,10 +175,10 @@ async function getRoute(stops,from){const pts=[from,...stops.map(s=>s.c)];
 /* ---- Python backend (falls back to built-in logic if the server is offline) ---- */
 async function api(p,b){const r=await fetch('/api/'+p,{method:b?'POST':'GET',headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});if(!r.ok)throw Error(p);return r.json()}
 async function apiPlan(){const todo=S.tasks.filter(k=>k.st==='todo'&&k.cands.length);
- const j=await api('plan',{start:{lat:start().lat,lon:start().lon},now:nowMin(),weekday:(new Date().getDay()+6)%7,mode:S.mode,
+ const j=await api('plan',{uid,start:{lat:start().lat,lon:start().lon},now:nowMin(),weekday:(new Date().getDay()+6)%7,mode:S.mode,
   tasks:todo.map(k=>({id:k.id,title:k.title,cat:k.cat||null,dur:k.dur,before:k.before,pin:k.pin,cands:k.cands.slice(0,8).map(c=>({lat:c.lat,lon:c.lon,name:c.name,oh:c.oh}))}))});
  const un=S.tasks.filter(k=>k.st==='todo'&&!k.cands.length);
- const stops=j.stops.map(x=>{const k=S.tasks.find(t=>t.id===x.task_id),c=k.cands[x.cand];return{k,i:x.cand,c,arr:x.arrive,dep:x.depart,dur:x.dur,o:openAt(c.oh,x.arrive),late:false,closed:false,why:x.why}});
+ const stops=j.stops.map(x=>{const k=S.tasks.find(t=>t.id===x.task_id),c=k.cands[x.cand];return{k,i:x.cand,c,arr:x.arrive,dep:x.depart,dur:x.dur,wait:x.wait,plannedArr:x.arrive,o:openAt(c.oh,x.arrive),late:false,closed:false,why:x.why}});
  j.dropped.forEach(d=>{const k=S.tasks.find(t=>t.id===d.task_id);if(k){k.reason=d.reason;un.push(k)}});
  return{stops,un}}
 /* ---- replanning ---- */
@@ -185,8 +187,8 @@ async function replan(reason){
  if(!start()){render();return}
  const my=++seq;S.route=null;S.si=0;let r;try{r=await apiPlan()}catch(e){r=compute();toast('Planner server is offline. Using the simple built-in planner.')}
  if(my!==seq)return;S.plan=r;
- if(r.stops.length){try{const rt=await getRoute(r.stops,start());if(my!==seq)return;S.route=rt;let t=nowMin();r.stops.forEach((s,i)=>{s.arr=t+rt.legs[i].duration/60;s.dep=s.arr+s.k.dur;t=s.dep;
-   s.late=s.k.before!=null&&s.arr>s.k.before;s.o=openAt(s.c.oh,s.arr);s.closed=s.o.open===false||(s.o.close!=null&&s.dep>s.o.close)})}
+ if(r.stops.length){try{const rt=await getRoute(r.stops,start());if(my!==seq)return;S.route=rt;let t=nowMin();r.stops.forEach((s,i)=>{const reach=t+rt.legs[i].duration/60;s.arr=s.wait?Math.max(reach,s.plannedArr):reach;if(s.wait)s.wait=s.arr-reach;s.dep=s.arr+(s.dur??s.k.dur);t=s.dep;
+   s.late=s.k.before!=null&&s.dep>s.k.before;s.o=openAt(s.c.oh,s.arr);s.closed=s.o.open===false||(s.o.close!=null&&s.dep>s.o.close)})}
   catch(e){toast('Route service is busy. Showing estimated times for now.')}}
  save();render();draw();
  if(S.on&&r.stops[0])speak('Next: '+r.stops[0].k.title+' at '+r.stops[0].c.name+', '+dSpeak(hav(start(),r.stops[0].c)*1000)+' away.')
@@ -206,7 +208,7 @@ async function add(text){text=text.trim();if(!text)return;if(!start())return toa
   try{await findCands(t)}catch(e){toast('Place search is unavailable right now. Try again in a minute.')}}
  await replan(items.length>1?`Added ${items.length} tasks`:`Added “${items[0].title}”`)}
 function act(a,id,i){const k=S.tasks.find(x=>x.id===id);if(!k)return;snap();
- if(a==='done'){k.st='done';const t0=S.arrAt?.[k.id],mn=t0?(Date.now()-t0)/60000:0;if(mn>=1&&mn<=180)api('event',{kind:'done',cat:k.cat,dwell:Math.round(mn)}).catch(()=>{});const s=S.plan?.stops.find(x=>x.k===k);if(s&&!S.user)S.start={lat:s.c.lat,lon:s.c.lon};return replan(`Completed “${k.title}”`)}
+ if(a==='done'){k.st='done';const t0=S.arrAt?.[k.id],mn=t0?(Date.now()-t0)/60000:0;if(mn>=1&&mn<=180)api('event',{uid,kind:'done',cat:k.cat,dwell:Math.round(mn)}).catch(()=>{});const s=S.plan?.stops.find(x=>x.k===k);if(s&&!S.user)S.start={lat:s.c.lat,lon:s.c.lon};return replan(`Completed “${k.title}”`)}
  if(a==='skip'){k.st='skip';return replan(`Skipped “${k.title}”`)}
  if(a==='back'){k.st='todo';return replan(`Restored “${k.title}”`)}
  if(a==='del'){S.tasks=S.tasks.filter(x=>x!==k);return replan(`Removed “${k.title}”`)}
@@ -268,7 +270,7 @@ function render(){
  let l='';(P?P.stops:[]).forEach((s,i)=>{const k=s.k,c=s.c;
   const hrs=c.oh?(s.o.open===true?`<span class="tag good">✓ Open on arrival${s.o.close?' · till '+fmt(s.o.close):''}</span>`:s.o.open===false?`<span class="tag bad">⚠ Closed at arrival</span>`:`<span class="tag">Hours: ${esc(c.oh)}</span>`):`<span class="tag">Hours not in map data</span>`;
   l+=`<div class="stop ${i?'':'cur'}"><div class="num">${i+1}</div><div><b>${esc(k.title)}</b><div class="sub">${esc(c.name)}${c.addr?' · '+esc(c.addr):''}</div>
-  <div class="meta">Arrive ~${fmt(s.arr)} · ${s.dur??k.dur} min there${k.before!=null?' · by '+fmt(k.before):''}</div>${hrs}${hsrc(s)}${far(s)}${s.late?'<span class="tag bad">⚠ Misses your deadline</span>':''}${s.closed&&s.o.open!==false?'<span class="tag bad">⚠ Closes before you finish</span>':''}
+  <div class="meta">Arrive ~${fmt(s.arr)} · ${s.dur??k.dur} min there${s.wait>=1?` · includes ${Math.round(s.wait)} min wait to open`:''}${k.before!=null?' · finish before '+fmt(k.before):''}</div>${hrs}${hsrc(s)}${far(s)}${s.late?'<span class="tag bad">⚠ Misses your deadline</span>':''}${s.closed&&s.o.open!==false?'<span class="tag bad">⚠ Closes before you finish</span>':''}
   <div class="why">${esc(s.why)}</div><div class="acts"><button class="btn sm" data-a="done" data-id="${k.id}">I’m here — done</button><button class="btn sec sm" data-a="skip" data-id="${k.id}">Skip</button><button class="btn sec sm" data-a="del" data-id="${k.id}">Remove</button><button class="btn sec sm" data-a="pinmap" data-id="${k.id}">Set on map</button>${k.cands.length>1?`<button class="btn sec sm" data-a="swap" data-id="${k.id}">Other place (${k.cands.length})</button>`:''}</div>${opts(s)}${hbox(s)}</div></div>`});
  (P?P.un:[]).forEach(k=>{l+=`<div class="stop"><div class="num">!</div><div><b>${esc(k.title)}</b><div class="sub">${esc(k.reason||'No matching place found nearby. Try a more specific name, e.g. “State Bank Main Road”.')}</div><div class="acts"><button class="btn sm" data-a="done" data-id="${k.id}">Mark done</button><button class="btn sec sm" data-a="del" data-id="${k.id}">Remove</button></div></div></div>`});
  if(!todo.length&&start())l=`<div class="block cream"><b>No tasks yet</b><div class="sub">Add errands above. Mention a time like “before 2 pm” and the planner visits it first.</div></div>`;

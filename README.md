@@ -8,7 +8,7 @@ Errand planner with a Python brain. Add tasks ("Bank before 2 pm, buy medicines,
     python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
     pip install -r requirements-dev.txt
     cd backend && uvicorn app.main:app --reload            # open http://localhost:8000
-    pytest                                                 # 13 tests
+    pytest                                                 # 22 tests
 
 ## Deploy (free): GitHub → Render
 1. Create an empty GitHub repo, then in this folder:
@@ -19,7 +19,7 @@ Errand planner with a Python brain. Add tasks ("Bank before 2 pm, buy medicines,
 3. In the service's Environment tab, optionally set `GEMINI_API_KEY`, `GEMINI_MODEL` (copy the current name from Google AI Studio) and `WAYFARER_CONTACT` (your email, used in the User-Agent for OpenStreetMap services).
 4. Open `https://<name>.onrender.com`. HTTPS is automatic, which phones need for location.
 
-Free-plan behaviour: sleeps after ~15 min idle (about a minute to wake) and the disk resets on restart, so the learned durations file is not permanent. Any host that runs a Dockerfile also works (`Dockerfile` included).
+Free-plan behaviour: sleeps after ~15 min idle (about a minute to wake) and the disk resets on restart, so learned visit times are not permanent. They are stored per browser under a random id, never shared between visitors. Any host that runs a Dockerfile also works (`Dockerfile` included).
 
 ## Streamlit
 Streamlit Community Cloud runs Streamlit scripts only, so it cannot host this FastAPI + map app. `streamlit_landing/` is a styled Streamlit page (name, description, preview image, "Open Wayfarer" button) that links to the live app:

@@ -30,8 +30,8 @@ def test_impossible_deadline_is_reported_not_dropped_silently():
 
 
 def test_conflict_between_two_deadlines_drops_one_with_reason():
-    a = planner.Task('a', 'A', 30, [C(0.05, 0)], before=600 + 40)
-    b = planner.Task('b', 'B', 30, [C(0.05, 0.05)], before=600 + 40)
+    a = planner.Task('a', 'A', 30, [C(0.05, 0)], before=600 + 60)
+    b = planner.Task('b', 'B', 30, [C(0.05, 0.05)], before=600 + 60)
     r = planner.plan(START, 600, [a, b])
     assert len(r['stops']) == 1 and len(r['dropped']) == 1
 
@@ -56,9 +56,9 @@ def test_rules_parser_splits_and_reads_deadline():
 
 def test_learning_moves_estimate_toward_real_durations(tmp_path, monkeypatch):
     monkeypatch.setenv('WAYFARER_DB', str(tmp_path / 't.db'))
-    assert store.estimate('Bank', 15) == 15
-    for _ in range(5): store.record('Bank', 30)
-    assert 15 < store.estimate('Bank', 15) < 30
+    assert store.estimate('me', 'Bank', 15) == 15
+    for _ in range(5): store.record('me', 'Bank', 30)
+    assert 15 < store.estimate('me', 'Bank', 15) < 30
 
 
 def test_api_plan_roundtrip(monkeypatch, tmp_path):
