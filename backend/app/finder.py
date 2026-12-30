@@ -1,21 +1,22 @@
 """Find the place a person named. Several free sources are asked at once, then every candidate is scored
 the same way: how well the words match (typos and initials allowed), then how near it is.
 `sure` is False when the best match is doubtful, so the app can ask instead of guessing."""
-import asyncio, math, re, time
+import asyncio, math, time
 from difflib import SequenceMatcher
 from . import places
+from .aliases import expand
 
 LOCAL_KM, FAR_KM = 25, 400
 # Words that say what kind of place it is, not which one. They count less than the name itself.
 GENERIC = set('''bank atm pharmacy medical medicals medicine medicines chemist hospital clinic doctor store stores shop
 supermarket grocery groceries market post office petrol fuel pump bakery sweets railway train metro bus station stop stand
 airport park garden restaurant cafe coffee hotel temple mosque masjid church mall gym police school college university
-library cinema theatre salon road street st main cross nearest near branch junction central terminus'''.split())
+library cinema theatre salon road street st main cross nearest near branch junction central terminus
+tower block gate building wing phase sector hostel apartment apartments flat floor house villa t b'''.split())
 ROAD = {'road', 'street', 'rd', 'marg', 'cross', 'main', 'lane', 'highway', 'flyover'}
-SAME = [{'st', 'saint'}, {'station', 'junction', 'jn', 'terminus', 'stn'}, {'mosque', 'masjid'}, {'centre', 'center'}, {'railway', 'train'}]
-# Initials people type for places whose map name is written in full.
-SHORT = {'sbi': 'state bank of india', 'pnb': 'punjab national bank', 'bob': 'bank of baroda', 'boi': 'bank of india',
-         'kfc': 'kfc', 'mcd': 'mcdonalds', 'ccd': 'cafe coffee day'}
+SAME = [{'st', 'saint'}, {'station', 'junction', 'jn', 'terminus', 'stn'}, {'mosque', 'masjid'}, {'centre', 'center'}, {'railway', 'train'},
+        {'tower', 't'}, {'block', 'blk', 'b'}, {'building', 'bldg'}]
+NUMBERED_KM = 2  # "tower 12" means the one around here, not one in another part of the city
 _cache = {}
 
 
@@ -23,9 +24,16 @@ def distinctive(ts):
     return [t for t in ts if t not in GENERIC]
 
 
+def numbered(ts):
+    """Tower 12, Block B 4, Gate 3: a number and otherwise only words for a kind of building."""
+    return any(t.isdigit() for t in ts) and not [t for t in distinctive(ts) if not t.isdigit()]
+
+
 def _sim(a, b):
     if a == b:
         return 1.0
+    if a.isdigit() or b.isdigit():
+        return 0.0
     if any(a in g and b in g for g in SAME):
         return 0.95
     if len(a) >= 4 and b.startswith(a) or len(b) >= 4 and a.startswith(b):
@@ -42,6 +50,8 @@ def match(ts, name, text='', kind=''):
     nw, tw, kw = places.toks(name), places.toks(text), places.toks(kind.replace('=', ' ').replace('_', ' '))
     if not ts or not nw:
         return 0.0, 0.0
+    if any(t.isdigit() and t not in nw and t not in tw for t in ts):
+        return 0.0, 0.0  # tower 14 is never an answer to tower 12
     initials = ''.join(w[0] for w in nw)
     got = total = 0.0
     used = set()
@@ -59,7 +69,7 @@ def match(ts, name, text='', kind=''):
                     0.5 * max((_sim(t, x) for x in tw), default=0.0))
         got, total = got + w * s, total + w
     joined, wanted = ''.join(nw), ''.join(ts)
-    recall = 1.0 if len(wanted) >= 5 and wanted in joined else got / total  # "chinna swamy" = "chinnaswamy"
+    recall = 1.0 if len(wanted) >= 5 and wanted in joined and not any(c.isdigit() for c in wanted) else got / total  # "chinna swamy" = "chinnaswamy"
     return recall, len(used) / len(nw)
 
 
@@ -101,9 +111,9 @@ def rank(ts, cands, origin, near=False, filters=None, area=()):
     return res
 
 
-def is_sure(res):
+def is_sure(res, limit=LOCAL_KM):
     # `cover` guards against a short query matching a long, different name (SBH and SBH Mutual Fund Office).
-    if not res or res[0]['match'] < 0.8 or res[0]['cover'] < 0.4 or res[0]['km'] > LOCAL_KM:
+    if not res or res[0]['match'] < 0.8 or res[0]['cover'] < 0.4 or res[0]['km'] > limit:
         return False
     if res[0]['match'] >= 0.95 and res[0]['cover'] >= 0.99:  # exactly the name they gave
         return True
@@ -129,7 +139,8 @@ async def _gather(jobs, seconds=9, enough=None, must=0):
     if late and not (enough and enough(results())):
         await asyncio.wait(late, timeout=max(0, seconds - (time.time() - began)))
     found, failed = results(), all(not t.done() or t.exception() for t in tasks)
-    partial = any(not t.done() or t.exception() for t in tasks[:must])
+    # True if none of the sources that look close by has answered (the first job is the wide search)
+    partial = must > 1 and all(not t.done() or t.exception() for t in tasks[1:must])
     late = [t for t in tasks if not t.done()]
     for t in late:
         t.cancel()
@@ -154,20 +165,28 @@ async def find(place, area, filters, lat, lon, radius, near=False, hints=None):
     if hit and time.time() - hit[0] < 600:
         return hit[1]
     typed = f'{place}, {area}' if area else place
-    place = ' '.join(SHORT.get(w.lower(), w) for w in place.split())
+    place = expand(place)
+    if numbered(places.toks(place)):  # "T12" and "12th tower" are written "Tower 12" on maps
+        ws = ['tower' if w == 't' else w for w in places.toks(place)]
+        place = ' '.join([w for w in ws if not w.isdigit()] + [w for w in ws if w.isdigit()])
     centre = await _area(area, lat, lon) if area else None
     query = place if centre or not area else f'{place} {area}'
     ts, (la, lo) = places.toks(place), centre or (lat, lon)
     unplaced = places.toks(area) if area and not centre else ()  # area not on the map: look for it in addresses
     full = f'{place}, {area}' if area else place
-    jobs = [places._photon(query, la, lo, LOCAL_KM), places._photon(place, la, lo, 5)]
+    jobs = [places._photon(query, la, lo, LOCAL_KM), places._photon(place, la, lo, 5),
+            places._nominatim(place, la, lo, True, NUMBERED_KM if numbered(ts) else 5)]
     if filters:
         jobs.append(places._photon(place, la, lo, 5, filters))
+    limit = NUMBERED_KM if numbered(ts) and not area else LOCAL_KM
+    if limit == NUMBERED_KM:
+        near = True
+        jobs.append(places._photon(place, la, lo, NUMBERED_KM))
     must = len(jobs)
-    jobs += [places._nominatim(full, lat, lon, True), places._nominatim(place, la, lo, True, 5), places._overpass_named(distinctive(ts) or ts, la, lo, 5000 if centre else 15000)]
+    jobs += [places._nominatim(full, lat, lon, True), places._overpass_named(distinctive(ts) or ts, la, lo, 5000 if centre else 15000)]
     if filters:
         jobs.append(places.by_category(filters, la, lo, radius))
-    cands, failed, partial = await _gather(jobs, must=must, enough=lambda cs: is_sure(rank(ts, cs, (la, lo), near, filters, unplaced)))
+    cands, failed, partial = await _gather(jobs, must=must, enough=lambda cs: is_sure(rank(ts, cs, (la, lo), near, filters, unplaced), limit))
     res = rank(ts, cands, (la, lo), near, filters, unplaced)
     if not res or res[0]['match'] < 0.8:  # nothing convincing nearby: other spellings, then farther away
         extra = [places._nominatim(full, lat, lon, False), places._photon(query, lat, lon, None)]
@@ -180,7 +199,7 @@ async def find(place, area, filters, lat, lon, radius, near=False, hints=None):
     if failed:
         raise RuntimeError('all place sources failed')
     in_address = res and all(max((_sim(t, w) for w in places.toks(res[0].get('text', ''))), default=0) >= 0.9 for t in unplaced)
-    sure = bool(is_sure(res) and in_address)
+    sure = bool(is_sure(res, limit) and in_address)
     note = None
     # Without the source that knows what is nearest, a shop some way off may not be the closest branch.
     doubt = partial and sure and res[0]['km'] > 1 and res[0].get('kind', '').startswith(('shop=', 'amenity='))
@@ -189,6 +208,8 @@ async def find(place, area, filters, lat, lon, radius, near=False, hints=None):
         note = f'Could not find “{typed}”. Check the spelling, add the area or city, or use “Set on map”.'
     elif res[0]['km'] > LOCAL_KM:
         note = f'Nothing called “{typed}” was found nearby. The closest match is {round(res[0]["km"])} km away.'
+    elif res[0]['km'] > limit:
+        note = f'No “{typed}” is marked on the map close to you. The nearest is {res[0]["km"]:.1f} km away. If you meant the one here, use “Set on map”.'
     elif doubt:
         note = f'Map search is only partly working right now, so there may be a closer “{typed}” than these.'
     elif not in_address:

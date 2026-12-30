@@ -95,7 +95,9 @@ def test_planner_stays_near_when_asked_for_near_me(find):
 def test_says_so_when_a_closer_branch_may_be_missing(find, monkeypatch):
     find([], 'x')
     async def down(*a): raise RuntimeError
-    async def nomi(*a): return [P('HDFC Bank', 4, 'amenity=bank')]
+    async def nomi(q, la, lo, bounded, km=25):
+        if km < 25: raise RuntimeError
+        return [P('HDFC Bank', 4, 'amenity=bank')]
     monkeypatch.setattr(places, '_photon', down); monkeypatch.setattr(places, '_nominatim', nomi)
     finder._cache.clear()
     r = asyncio.run(finder.find('HDFC Bank', None, None, *HERE, 4000, True))
@@ -109,3 +111,43 @@ def test_a_stuck_source_does_not_hold_up_a_clear_answer(find, monkeypatch):
     monkeypatch.setattr(places, '_overpass_named', stuck); monkeypatch.setattr(places, '_photon', ok)
     finder._cache.clear(); t = time.time()
     assert asyncio.run(finder.find('Lalbagh', None, None, *HERE, 4000))['sure'] and time.time() - t < 5
+
+
+# ---- the way people actually talk ----
+@pytest.mark.parametrize('text,place', [
+    ('Mac D', "McDonald's"), ('MCD', "McDonald's"), ('mc d near me', "McDonald's"), ('MC Mac D', "McDonald's"),
+    ('go to macd for a burger', "McDonald's"), ('uh like I just want to go to like Mac D', "McDonald's"),
+    ('Mac D which is a restaurant for burger', "McDonald's"), ('MacBook repair', 'MacBook repair'),
+    ('tower 12 location', 'tower 12'), ('go to the location of tower 12', 'tower 12'), ('where is tower 12 located', 'tower 12'),
+    ('I am in tower 14 and I want to go to tower 12', 'tower 12'), ("I'm currently in 14th tower, take me to tower 12", 'tower 12'),
+    ('from tower 14 to tower 12', 'tower 12'), ('go to tower 12 from tower 14', 'tower 12'), ('I want to eat a burger', 'burger'),
+])
+def test_spoken_phrases(text, place):
+    assert [t['place'] for t in nlp.parse_rules(text)] == [place]
+
+
+@pytest.mark.parametrize('typed', ['tower 12', 'T12', '12th tower', 'tower twelve', 'Tower-12'])
+@pytest.mark.parametrize('name', ['Tower 12'])
+def test_numbered_tower_is_exact(find, typed, name):
+    r = find([P('Tower 14', .05, 'building=yes'), P('Tower 1', .06, 'building=yes'), P('Tower 120', .07), P(name, .2, 'building=yes')], typed)
+    assert r['sure'] and [c['name'] for c in r['cands']] == [name]
+
+
+@pytest.mark.parametrize('name', ['T-12', '12th Tower', 'Tower12', 'Green Heights Tower 12'])
+def test_other_ways_a_map_writes_tower_12(find, name):
+    assert find([P('Tower 14', .05), P(name, .2)], 'tower 12')['cands'][0]['name'] == name
+
+
+def test_tower_far_away_is_not_assumed_to_be_yours(find):
+    r = find([P('Tower 12', 9, 'building=yes')], 'tower 12')
+    assert not r['sure'] and 'Set on map' in r['note']
+
+
+def test_nearest_mcdonalds_for_a_nickname(find):
+    r = find([P('McDowell Store', .1), P("McDonald's", 2, 'amenity=fast_food'), P("McDonald's", .5, 'amenity=fast_food')], 'mac d')
+    assert r['sure'] and r['cands'][0]['name'] == "McDonald's" and r['cands'][0]['lat'] < HERE[0] + .006
+
+
+def test_burger_finds_a_burger_place_by_cuisine(find):
+    r = find([P("Someone's Kitchen", .1), P('Truffles', .5, 'amenity=restaurant', alts=['burger'])], 'burger')
+    assert r['cands'][0]['name'] == 'Truffles'

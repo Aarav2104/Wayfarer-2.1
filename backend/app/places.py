@@ -25,13 +25,13 @@ def _check(server):
 
 
 async def _overpass(ql):
-    """After a connection failure, skip Overpass for a minute so that searches stay quick."""
+    """After a connection failure, skip Overpass for five minutes so that searches stay quick."""
     _check('overpass')
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(20, connect=4), headers=UA) as c:
             r = await c.post(OVERPASS, data={'data': ql})
     except httpx.TransportError:
-        _down['overpass'] = time.time() + 60
+        _down['overpass'] = time.time() + 300
         raise
     r.raise_for_status()
     return [_osm(e) for e in r.json().get('elements', []) if _pos(e)[0] is not None]
@@ -71,7 +71,7 @@ def _osm(e):
     return {'lat': la, 'lon': lo, 'name': tg.get('name:en') or tg.get('name') or tg.get('brand') or '',
             'addr': tg.get('addr:street') or tg.get('addr:suburb') or '', 'oh': tg.get('opening_hours'),
             'ph': tg.get('phone') or tg.get('contact:phone') or '', 'road': 'highway' in tg and 'bus_stop' != tg['highway'],
-            'kind': _kind(tg), 'alts': [n for k in ('name', 'alt_name', 'short_name', 'old_name', 'official_name', 'brand', 'operator')
+            'kind': _kind(tg), 'alts': [n for k in ('name', 'alt_name', 'short_name', 'old_name', 'official_name', 'brand', 'operator', 'cuisine')
                                         for n in tg.get(k, '').split(';') if n],
             'text': ' '.join(tg.get(k, '') for k in ('addr:housename', 'addr:street', 'addr:suburb'))}
 
@@ -120,16 +120,26 @@ async def osrm_table(pts, mode):
 STOP = {'the', 'of', 'in', 'at', 'near', 'to', 'and', 'for', 'my', 'go', 'want', 'i', 'is'}
 
 
+ORDINAL = re.compile(r'\b(\d+)(?:st|nd|rd|th)\b')
+NUMBER = {w: str(i) for i, w in enumerate('zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen '
+                                          'fifteen sixteen seventeen eighteen nineteen twenty'.split())}
+
+
 def norm(s):
     return re.sub(r'[^\w ]|_', ' ', (s or '').lower().replace("'", '').replace('\u2019', '').replace('.', ''))
 
 
 def toks(q):
-    return [w for w in norm(q).split() if w not in STOP]
+    s = ORDINAL.sub(r'\1', norm(q))  # "12th tower" = "tower 12"
+    s = re.sub(r'(?<=[^\W\d])(?=\d)|(?<=\d)(?=[^\W\d])', ' ', s)  # "T12" = "T 12"
+    return [str(int(w)) if w.isdecimal() else NUMBER.get(w, w) for w in s.split() if w not in STOP]
 
 
 async def _overpass_named(ts, lat, lon, radius):
-    alt = '|'.join(t for t in ts if len(t) >= 3)
+    alt = '|'.join(t for t in ts if len(t) >= 3 and not t.isdigit())
+    nums = [t for t in ts if t.isdigit()]
+    if nums and not alt:  # "tower 12": everything close by with that number in its name
+        alt, radius = f'(^|[^0-9]){nums[0]}([^0-9]|$)', min(radius, 3000)
     if not alt:
         return []
     near = f'(around:{int(radius)},{lat},{lon})'
@@ -185,7 +195,7 @@ async def _photon_get(path, params):
         async with httpx.AsyncClient(timeout=httpx.Timeout(8, connect=4), headers=UA) as c:
             r = await c.get('https://photon.komoot.io/' + path, params=params)
     except httpx.TransportError:
-        _down['photon'] = time.time() + 60
+        _down['photon'] = time.time() + 300
         raise
     r.raise_for_status()
     out = []

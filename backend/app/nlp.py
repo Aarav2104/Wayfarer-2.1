@@ -3,6 +3,7 @@ Model output is validated and never trusted: it can only fill a small fixed sche
 import json, os, re
 from datetime import date
 import httpx
+from .aliases import expand
 from .finder import distinctive
 from .places import toks
 
@@ -31,7 +32,7 @@ CATS = [
     (r'\brailway|\btrain\b', 'Railway station', ['railway=station', 'railway=halt'], 10),
     (r'\bbus (?:stop|stand|station)', 'Bus stop', ['highway=bus_stop', 'amenity=bus_station'], 5),
     (r'\bairport\b', 'Airport', ['aeroway=aerodrome'], 30),
-    (r'\brestaurant|\b(?:lunch|dinner|breakfast)\b', 'Restaurant', ['amenity=restaurant', 'amenity=fast_food'], 45),
+    (r'\bburger|\bpizza|\bmc\s*-?donald|\bdomino|\bkfc\b|\bbiryani|\brestaurant|\b(?:lunch|dinner|breakfast)\b', 'Restaurant', ['amenity=restaurant', 'amenity=fast_food'], 45),
     (r'\bcafe\b|\bcoffee\b', 'Cafe', ['amenity=cafe'], 30),
     (r'\bmall\b', 'Mall', ['shop=mall'], 60),
     (r'\bgym\b', 'Gym', ['leisure=fitness_centre'], 60),
@@ -64,18 +65,37 @@ NEAR = re.compile(r"\s*\b(?:(?:which\s+is\s+|that\s+is\s+|that's\s+)?(?:very\s+)
 NEAREST = re.compile(r'^(?:the\s+|a\s+|an\s+|any\s+)?(?:nearest|closest|nearby)\s+', re.I)
 FROM = re.compile(r'\s+(?:from|at)\s+(?:the\s+)?(.+)$', re.I)
 AREA = re.compile(r'^(.+?)\s+(?:in|at|on|near|beside|opposite|next to|close to)\s+(?:the\s+)?(.+)$', re.I)
+# Words said around a place that are not part of its name: "tower 12 location", "the address of tower 12"
+SPOKEN = re.compile(r"\b(?:you\s+know|i\s+mean|actually|basically|like)\b,?\s*", re.I)
+ABOUT = re.compile(r"^(?:the\s+)?(?:exact\s+|current\s+)?(?:location|address|place|spot|directions?|route|way)\s+(?:of|for|to|called|named)\s+", re.I)
+TAIL = re.compile(r"(?:'s)?\s+(?:(?:exact\s+)?(?:location|address|place|spot|side)|(?:is\s+)?(?:located|situated)|right\s+now|now|today|asap|quickly|also|only)$", re.I)
+WHY = re.compile(r"\s+(?:(?:which|that|it)\s+is\b.*|(?:for|to)\s+(?:(?:a|an|some|my|the)\s+)?(?:eat|have|buy|get|grab|meet|collect|pick|see|"
+                 r"burgers?|pizzas?|food|lunch|dinner|breakfast|snacks?|coffee|tea|shopping|work|class|meeting)\b.*)$", re.I)
+ORIGIN = re.compile(r"^(?:(?:go|going)\s+)?from\s+.+?\s+to\s+(.+)$", re.I)
+WHERE_I_AM = re.compile(r"^(?:(?:so|like|right\s+now|currently|now)\s+)*(?:i\s*am|i'?m|we\s+are|we're)\s+(?:(?:like|right\s+now|currently|now|standing|sitting|staying)\s+)*(?:in|at|on|near|inside)\b", re.I)
+CRAVING = re.compile(r"^(?:eat|have|get|grab|buy|order)\s+(?:(?:a|an|some|the)\s+)?(burger|pizza|biryani|dosa|ice\s*cream|coffee|sandwich|momos?|shawarma|noodles|chicken)s?$", re.I)
 KIND = re.compile(r'^(?:the|a|an|any|some)\s+', re.I)
 
 
 def understand(text):
     """Split a sentence into the place name, the area it is in, and whether 'near me' was said.
     place is None for a plain errand such as 'buy medicines', where any suitable place will do."""
-    t = re.sub(r'\s+', ' ', FILLER.sub('', text)).strip(' .?!')
+    t = re.sub(r'\s+', ' ', SPOKEN.sub('', FILLER.sub('', text)) or text).strip(' .?!,')
     near = bool(NEAR.search(t))
     t = NEAR.sub('', t).strip(' .?!,')
     t = LEAD.sub('', t, count=1) or t
+    trip = ORIGIN.match(t)
+    if trip:
+        t = 'go to ' + LEAD.sub('', trip[1], count=1)
     go = GO.match(t)
     body = t[go.end():] if go else t
+    if ABOUT.match(body):
+        go, body = True, ABOUT.sub('', body)
+    if go:
+        body = re.sub(r'\s+from\s+(?:here|my|the|tower|block|gate|hostel|home|office)\b.*$', '', body, flags=re.I) or body
+    while TAIL.search(body):
+        body = TAIL.sub('', body)
+    craving = CRAVING.match(body)
     if NEAREST.match(body):
         near, go, body = True, go or True, NEAREST.sub('', body)
     title = KIND.sub('', body) if go else body
@@ -83,16 +103,21 @@ def understand(text):
     place = body
     if errand:
         m = FROM.search(body)
-        place = m[1] if m else None
+        place = m[1] if m else craving[1] if craving else None
     area = None
     if place:
-        place = KIND.sub('', place)
+        place = expand(WHY.sub('', KIND.sub('', place)) or place)
         m = AREA.match(place)
         if m:
             place, area = m[1], m[2]
         if not distinctive(toks(place)):  # only a kind of place, e.g. "railway station"
             place = None if _cat(body) else place
     return {'title': title or text, 'place': place, 'area': area, 'near': near}
+
+
+def _words(title):
+    u = understand(title)
+    return f"{u['title']} {u['place'] or ''}"
 
 
 def _cat(text):
@@ -112,14 +137,15 @@ def _task(title, cat, before, dur=None, about=None):
 
 def parse_rules(text):
     tasks = []
-    for part in re.split(r'\s*(?:,|;|\band\b|\bthen\b)\s*', text, flags=re.I):
-        part = part.strip()
-        if not part:
-            continue
+    parts = [p.strip(' .') for p in re.split(r'\s*(?:,|;|\band\b|\bthen\b|\bso\b(?=\s+(?:i|take|go)\b))\s*', text, flags=re.I)]
+    parts = [p for p in parts if re.search(r'\w', FILLER.sub('', p))]
+    # "I am in tower 14 and want to go to tower 12": the first half is not an errand
+    parts = [p for p in parts if not WHERE_I_AM.match(FILLER.sub('', p))] or parts
+    for part in parts:
         m = TIME.search(part)
         before = _minutes(int(m[1]), int(m[2] or 0), m[3]) if m else None
         title = re.sub(r'\s+', ' ', part.replace(m[0], '') if m else part).strip(' .') or part
-        tasks.append(_task(title, _cat(understand(title)['title']), before))
+        tasks.append(_task(title, _cat(_words(title)), before))
     return tasks[:10]
 
 
